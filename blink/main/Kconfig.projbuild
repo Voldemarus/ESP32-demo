@@ -1,4 +1,4 @@
-menu "Example Configuration"
+menu "Настройки прошивки"
 
     orsource "$IDF_PATH/examples/common_components/env_caps/$IDF_TARGET/Kconfig.env_caps"
 
@@ -64,5 +64,18 @@ menu "Example Configuration"
         default "RedCamelsGoToTheEast"
         help
             Пароль для доступа к выбранной сети WiFi
+
+    config MDNS_HOST_NAME
+        string "Имя хоста, например, esp-32"
+        default "Climat"
+        help
+            Название хоста, будет видно как esp-32.local
+
+    config MDNS_INSTANCE_NAME
+        string "Описание сервиса Bonjour"
+        default "Сервис параметров окружающей среды"
+        help
+            Понятное пользователю описание назначения сервиса
+
 
 endmenu

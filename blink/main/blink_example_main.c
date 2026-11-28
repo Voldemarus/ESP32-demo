@@ -13,6 +13,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdbool.h>
 
 /* FreeRTOS — строго первым */
 #include "freertos/FreeRTOS.h"
@@ -23,17 +24,39 @@
 #include "esp_mac.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
+#include "esp_netif.h"
 #include "nvs_flash.h"
 #include "lwip/err.h"
 #include "lwip/sys.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "sdkconfig.h"
+#include "mdns.h"
+#include "esp_http_server.h"
 
 static const char *TAG = "example";
 
 #define BLINK_GPIO CONFIG_BLINK_GPIO
 #define BLINK_GPIO_2 CONFIG_BLINK_GPIO_2
+
+/* Версия прошивки. Можно переопределить на этапе сборки:
+ *   idf.py -DFIRMWARE_VERSION=\"1.2.3\" build
+ * или автоматически из git-тега в CMakeLists.txt */
+#ifndef FIRMWARE_VERSION
+#define FIRMWARE_VERSION "1.0"
+#endif
+
+/* Fallback-имена для mDNS, если не заданы в Kconfig */
+#ifdef CONFIG_MDNS_HOST_NAME
+#define MDNS_HOSTNAME CONFIG_MDNS_HOST_NAME
+#else
+#define MDNS_HOSTNAME "esp32-blinking"
+#endif
+#ifdef CONFIG_MDNS_INSTANCE_NAME
+#define MDNS_INSTANCE CONFIG_MDNS_INSTANCE_NAME
+#else
+#define MDNS_INSTANCE "ESP32 Blink"
+#endif
 
 /* Биты группы событий Wi-Fi */
 #define WIFI_CONNECTED_BIT BIT0
@@ -44,26 +67,26 @@ static int s_retry_num = 0;
 static uint8_t s_led_state = 0;
 static volatile bool s_error_blink_active = false;
 static TaskHandle_t s_err_blink_task = NULL;
-static uint8_t WiFiConnected = 0;
+static volatile bool s_wifi_connected = false;
+
+/* Конфигурация подключенного оборудования */
+static uint8_t HW_BME_280 = 0;  /* температура и влажность */
+static uint8_t HW_SGD40 = 0;    /* датчик газа */
+static uint8_t HW_MAX30102 = 0; /* пульсоксиметр */
+
+static httpd_handle_t server = NULL;
 
 /* ==================================================================
  *  Индикация ошибок Wi-Fi (не блокирует другие задачи)
  * ================================================================== */
 
 /**
- * @brief Запустить индикацию ошибки Wi-Fi — мигание N раз.
+ * @brief Задача фоновой индикации ошибок внешним светодиодом.
  *
- * Функция НЕ блокирует вызывающий код: она лишь отправляет уведомление
- * задаче `err_blink_task`, которая выполнит мигание в фоне.
- *
- * Соответствие количества миганий типу ошибки:
- *   1 — неизвестная ошибка
- *   2 — сеть (AP) не найдена
- *   3 — ошибка аутентификации (неверный пароль)
- *   4 — таймаут 4-way handshake (неверный пароль/шифрование)
- *   5 — ошибка ассоциации
- *
- * @param blink_count число миганий (0 — ничего не делать)
+ * Ждёт уведомления бесконечно (без нагрузки на CPU). По получении
+ * мигает `BLINK_GPIO_2` 0.3 с вкл / 0.3 с выкл нужное число раз,
+ * затем держит паузу 2 с. На время индикации взводит флаг
+ * `s_error_blink_active`, чтобы основной цикл не конфликтовал за пин.
  */
 static void err_blink_task(void *arg)
 {
@@ -82,19 +105,27 @@ static void err_blink_task(void *arg)
             }
             vTaskDelay(pdMS_TO_TICKS(2000));
 
-            gpio_set_level(BLINK_GPIO_2, !s_led_state);
+            /* Возвращаем пин в согласованное состояние */
+            gpio_set_level(BLINK_GPIO_2, 0);
             s_error_blink_active = false;
         }
     }
 }
 
 /**
- * @brief Задача фоновой индикации ошибок внешним светодиодом.
+ * @brief Запустить индикацию ошибки Wi-Fi — мигание N раз.
  *
- * Ждёт уведомления бесконечно (без нагрузки на CPU). По получении
- * мигает `BLINK_GPIO_2` 0.3 с вкл / 0.3 с выкл нужное число раз,
- * затем держит паузу 2 с. На время индикации взводит флаг
- * `s_error_blink_active`, чтобы основной цикл не конфликтовал за пин.
+ * Функция НЕ блокирует вызывающий код: она лишь отправляет уведомление
+ * задаче `err_blink_task`, которая выполнит мигание в фоне.
+ *
+ * Соответствие количества миганий типу ошибки:
+ *   1 — неизвестная ошибка
+ *   2 — сеть (AP) не найдена
+ *   3 — ошибка аутентификации (неверный пароль)
+ *   4 — таймаут 4-way handshake (неверный пароль/шифрование)
+ *   5 — ошибка ассоциации
+ *
+ * @param blink_count число миганий (0 — ничего не делать)
  */
 static void report_wifi_error(int blink_count)
 {
@@ -104,11 +135,11 @@ static void report_wifi_error(int blink_count)
     }
 
     static const char *err_messages[] = {
-        "неизвестная ошибка",                                   /* 1 */
-        "сеть (AP) не найдена",                                 /* 2 */
-        "ошибка аутентификации (неверный пароль)",              /* 3 */
-        "таймаут 4-way handshake (неверный пароль/шифрование)", /* 4 */
-        "ошибка ассоциации",                                    /* 5 */
+        "неизвестная ошибка",
+        "сеть (AP) не найдена",
+        "ошибка аутентификации (неверный пароль)",
+        "таймаут 4-way handshake (неверный пароль/шифрование)",
+        "ошибка ассоциации",
     };
 
     int idx = blink_count - 1;
@@ -136,26 +167,30 @@ static void configure_led(void)
 
 static void blink_led(void)
 {
-    if (!WiFiConnected)
+    /* Не мешаем задаче индикации ошибок */
+    if (s_error_blink_active)
+        return;
+
+    if (!s_wifi_connected)
     {
-        // Если не установлено соединение, моргаем диодом на плате */
+        /* нет соединения — мигаем встроенным светодиодом */
         gpio_set_level(BLINK_GPIO, s_led_state);
+        gpio_set_level(BLINK_GPIO_2, 0);
     }
     else
     {
-        /* моргаем внешним диодом */
+        /* есть соединение — мигаем внешним светодиодом */
+        gpio_set_level(BLINK_GPIO, 1);
         gpio_set_level(BLINK_GPIO_2, s_led_state);
     }
 }
 
-/**
- *  Включаем светодиод на плате, выключаем внешний индикатор ошибок
- */
+/** Включаем светодиод на плате, выключаем внешний индикатор ошибок */
 static void turn_on_wifi_indicator(void)
 {
     gpio_set_level(BLINK_GPIO, 1);
     gpio_set_level(BLINK_GPIO_2, 0);
-    WiFiConnected = 1;
+    s_wifi_connected = true;
 }
 
 /* ==================================================================
@@ -173,28 +208,27 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
     {
         wifi_event_sta_disconnected_t *ev = (wifi_event_sta_disconnected_t *)event_data;
         ESP_LOGW(TAG, "WiFi disconnected, reason=%d", ev->reason);
-        WiFiConnected = 0; /* выключаем индикатор на плате */
-        /* Индикация ошибки — количество миганий зависит от причины */
+        s_wifi_connected = false;
+
         switch (ev->reason)
         {
         case WIFI_REASON_NO_AP_FOUND:
-            report_wifi_error(2); /* AP не найдена */
+            report_wifi_error(2);
             break;
         case WIFI_REASON_AUTH_FAIL:
-            report_wifi_error(3); /* Неверный пароль */
+            report_wifi_error(3);
             break;
         case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
-            report_wifi_error(4); /* Ошибка 4-way handshake */
+            report_wifi_error(4);
             break;
         case WIFI_REASON_ASSOC_FAIL:
-            report_wifi_error(5); /* Ошибка ассоциации */
+            report_wifi_error(5);
             break;
         default:
-            report_wifi_error(1); /* Прочее */
+            report_wifi_error(1);
             break;
         }
 
-        /* При неверном пароле повторять бессмысленно */
         if (ev->reason == WIFI_REASON_AUTH_FAIL ||
             ev->reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT)
         {
@@ -220,7 +254,6 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         ESP_LOGI(TAG, "Got IP: " IPSTR, IP2STR(&ev->ip_info.ip));
         s_retry_num = 0;
         xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
-        /* включаем индикатор */
         turn_on_wifi_indicator();
     }
 }
@@ -233,7 +266,7 @@ int wifi_init_sta(void)
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     esp_netif_create_default_wifi_sta();
 
-    // Инициализация NVS — обязательна для Wi-Fi
+    /* Инициализация NVS — обязательна для Wi-Fi */
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND)
     {
@@ -276,8 +309,7 @@ int wifi_init_sta(void)
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_LOGI(TAG, "wifi_init_sta: подключение к SSID '%s'", CONFIG_WIFI_NAME);
 
-    /* Необязательное ожидание: убеждаемся в исходе, но не блокируем
-       остальную систему — индикация ошибок уже работает в своей задаче. */
+    /* Ждём исход: подключились или исчерпали попытки */
     EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
                                            WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
                                            pdFALSE, pdFALSE, portMAX_DELAY);
@@ -286,11 +318,197 @@ int wifi_init_sta(void)
         ESP_LOGI(TAG, "Подключен к %s", CONFIG_WIFI_NAME);
         return 1;
     }
-    else
+
+    ESP_LOGE(TAG, "Не удалось подключиться к %s", CONFIG_WIFI_NAME);
+    return 0;
+}
+
+/* ==================================================================
+ *  Настройка Bonjour (он же mDNS)
+ * ================================================================== */
+
+/* Добавляет имя модуля в строку, разделяя пробелом.
+   Корректно работает с усечением буфера. */
+static void append_module(char *buf, size_t size, size_t *pos, const char *name)
+{
+    if (*pos >= size - 1)
     {
-        ESP_LOGE(TAG, "Не удалось подключиться к %s", CONFIG_WIFI_NAME);
+        return; /* места нет — выходим */
+    }
+    int n = snprintf(buf + *pos, size - *pos, "%s%s",
+                     (*pos > 0) ? " " : "", name);
+    if (n > 0)
+    {
+        *pos += (size_t)n;
+        if (*pos >= size)
+        { /* при усечении snprintf вернул "сколько хотелось" */
+            *pos = size - 1;
+        }
+    }
+}
+
+/**
+ * Инициализация службы mDNS (Bonjour).
+ * Возвращает 1 при успешном завершении и 0 при ошибке.
+ */
+uint8_t start_mdns_service(void)
+{
+    esp_err_t err = mdns_init();
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Ошибка инициализации mDNS: %s", esp_err_to_name(err));
         return 0;
     }
+
+    mdns_hostname_set(MDNS_HOSTNAME);
+    mdns_instance_name_set(MDNS_INSTANCE);
+
+    /* Собираем строку конфигурации оборудования */
+    char hardware_string[128] = {0};
+    size_t pos = 0;
+    if (HW_BME_280)
+        append_module(hardware_string, sizeof(hardware_string), &pos, "BME280");
+    if (HW_SGD40)
+        append_module(hardware_string, sizeof(hardware_string), &pos, "SGD40");
+    if (HW_MAX30102)
+        append_module(hardware_string, sizeof(hardware_string), &pos, "MAX30102");
+
+    if (hardware_string[0] == '\0')
+    {
+        snprintf(hardware_string, sizeof(hardware_string), "None");
+    }
+    ESP_LOGI(TAG, "Hardware: [%s]", hardware_string);
+
+    /* Настраиваем параметры сервиса.
+     * TODO: FIRMWARE_VERSION можно автоматически подставлять из git-тега
+     *       через CMake (add_compile_definitions). Пока — #define выше. */
+    mdns_txt_item_t serviceTextData[] = {
+        {"board", "esp32"},
+        {"version", FIRMWARE_VERSION},
+        {"hardware", hardware_string},
+    };
+    size_t txt_count = sizeof(serviceTextData) / sizeof(serviceTextData[0]);
+
+    /* Запускаем сервис в локальную сеть */
+    err = mdns_service_add("ESP32-Web-Service", "_http", "_tcp", 8080,
+                           serviceTextData, txt_count);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "mdns_service_add failed: %s", esp_err_to_name(err));
+        return 0;
+    }
+
+    ESP_LOGI(TAG, "mDNS service started");
+    return 1;
+}
+
+/* ==================================================================
+ *  Web-сервер
+ * ================================================================== */
+// /* Запуск веб-сервера */
+// httpd_handle_t start_webserver(void)
+// {
+//     httpd_config_t config = HTTPD_DEFAULT_CONFIG(); // Конфигурация по умолчанию
+//     httpd_handle_t server = NULL;
+
+//     // Запуск сервера
+//     if (httpd_start(&server, &config) == ESP_OK)
+//     {
+//         ESP_LOGI(TAG, "Веб-сервер запущен на порту %d", config.server_port);
+//         // Здесь будет регистрация обработчиков (URI)
+//     }
+//     else
+//     {
+//         ESP_LOGE(TAG, "Не удалось запустить веб-сервер");
+//         return NULL;
+//     }
+//     return server;
+// }
+
+/* Остановка веб-сервера */
+void stop_webserver(httpd_handle_t server)
+{
+    if (server)
+    {
+        httpd_stop(server);
+        ESP_LOGI(TAG, "Веб-сервер остановлен");
+    }
+}
+
+/* HTML-страница для отдачи (можно вынести в отдельный файл) */
+static const char *html_page =
+    "<!DOCTYPE html><html><head><title>ESP32 Web Server</title></head>"
+    "<body><h1>ESP32 Web Server</h1>"
+    "<p>Светодиод: <a href=\"/led?state=on\">ВКЛ</a> | <a href=\"/led?state=off\">ВЫКЛ</a></p>"
+    "</body></html>";
+
+/* Обработчик GET-запроса для "/" */
+static esp_err_t root_get_handler(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/html");
+    httpd_resp_send(req, html_page, HTTPD_RESP_USE_STRLEN);
+    return ESP_OK;
+}
+
+/* Структура для регистрации URI */
+static const httpd_uri_t root_uri = {
+    .uri = "/",
+    .method = HTTP_GET,
+    .handler = root_get_handler,
+    .user_ctx = NULL};
+
+/* Обработчик GET-запроса для "/led" */
+static esp_err_t led_get_handler(httpd_req_t *req)
+{
+    char buf[100];
+    size_t buf_len = httpd_req_get_url_query_len(req) + 1;
+
+    if (buf_len > 1)
+    {
+        if (httpd_req_get_url_query_str(req, buf, buf_len) == ESP_OK)
+        {
+            char param[32];
+            if (httpd_query_key_value(buf, "state", param, sizeof(param)) == ESP_OK)
+            {
+                if (strcmp(param, "on") == 0)
+                {
+                    gpio_set_level(BLINK_GPIO, 1); // Включаем светодиод
+                }
+                else if (strcmp(param, "off") == 0)
+                {
+                    gpio_set_level(BLINK_GPIO, 0); // Выключаем светодиод
+                }
+            }
+        }
+    }
+    // Отправляем простой ответ
+    const char *resp = "OK";
+    httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+    return ESP_OK;
+}
+
+static const httpd_uri_t led_uri = {
+    .uri = "/led",
+    .method = HTTP_GET,
+    .handler = led_get_handler,
+    .user_ctx = NULL};
+
+httpd_handle_t start_webserver(void)
+{
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    httpd_handle_t server = NULL;
+
+    if (httpd_start(&server, &config) == ESP_OK)
+    {
+        // Регистрация всех обработчиков
+        httpd_register_uri_handler(server, &root_uri);
+        httpd_register_uri_handler(server, &led_uri);
+
+        ESP_LOGI(TAG, "Запущен Web-сервер  на порту %d", config.server_port);
+
+        return server;
+    }
+    return NULL;
 }
 
 /* ==================================================================
@@ -306,15 +524,26 @@ void app_main(void)
     xTaskCreate(err_blink_task, "err_blink", 2048, NULL, 5, &s_err_blink_task);
 
     /* Поднимаем WiFi соединение */
-    int WiFiConnected = wifi_init_sta();
-
-    /* Включаем цикл, работающий пока работает соединение */
-    while (WiFiConnected)
+    if (!wifi_init_sta())
     {
-        /* ESP_LOGI(TAG, "Индикатор  %s", s_led_state ? "Вкл." : "Выкл."); */
+        ESP_LOGE(TAG, "WiFi не подключен — работает только индикация ошибок");
+        /* app_main завершится, но err_blink_task продолжит работу */
+        return;
+    }
+
+    /* Если удалось — активируем локальный сервис */
+    if (!start_mdns_service())
+    {
+        ESP_LOGW(TAG, "mDNS не запущен, продолжаем без него");
+    }
+
+    server = start_webserver(); // Запускаем веб-сервер
+
+    /* Основной цикл: мигаем индикатором в соответствии с состоянием */
+    while (1)
+    {
         blink_led();
         s_led_state = !s_led_state;
-        /* Таймер в отдельном потоке */
-        vTaskDelay(CONFIG_BLINK_PERIOD / portTICK_PERIOD_MS);
+        vTaskDelay(pdMS_TO_TICKS(CONFIG_BLINK_PERIOD));
     }
 }

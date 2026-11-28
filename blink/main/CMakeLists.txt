@@ -4,6 +4,8 @@ idf_component_register(
         esp_common
 	esp_gdbstub	# поддержка отладчика без JTAG
         esp_libc        # базовая C-библиотека (заменяет newlib)
+        mdns            # протокол Bonjour
+        esp_http_server  # Web-сервер
         freertos
         log
         esp_wifi
