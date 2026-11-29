@@ -33,8 +33,11 @@
 #include "sdkconfig.h"
 #include "mdns.h"
 #include "esp_http_server.h"
+#include "driver/i2c_master.h"
 
-static const char *TAG = "example";
+#include "PulsOximeter.h"
+
+static const char *TAG = "Dushnila";
 
 #define BLINK_GPIO CONFIG_BLINK_GPIO
 #define BLINK_GPIO_2 CONFIG_BLINK_GPIO_2
@@ -50,12 +53,12 @@ static const char *TAG = "example";
 #ifdef CONFIG_MDNS_HOST_NAME
 #define MDNS_HOSTNAME CONFIG_MDNS_HOST_NAME
 #else
-#define MDNS_HOSTNAME "esp32-blinking"
+#define MDNS_HOSTNAME "dushnila"
 #endif
 #ifdef CONFIG_MDNS_INSTANCE_NAME
 #define MDNS_INSTANCE CONFIG_MDNS_INSTANCE_NAME
 #else
-#define MDNS_INSTANCE "ESP32 Blink"
+#define MDNS_INSTANCE "Dushnila"
 #endif
 
 /* Биты группы событий Wi-Fi */
@@ -73,6 +76,8 @@ static volatile bool s_wifi_connected = false;
 static uint8_t HW_BME_280 = 0;  /* температура и влажность */
 static uint8_t HW_SGD40 = 0;    /* датчик газа */
 static uint8_t HW_MAX30102 = 0; /* пульсоксиметр */
+
+static pulseoximeter_reading_t oxygen_reading; /* данные пуольсоксиметра */
 
 static httpd_handle_t server = NULL;
 
@@ -405,25 +410,6 @@ uint8_t start_mdns_service(void)
 /* ==================================================================
  *  Web-сервер
  * ================================================================== */
-// /* Запуск веб-сервера */
-// httpd_handle_t start_webserver(void)
-// {
-//     httpd_config_t config = HTTPD_DEFAULT_CONFIG(); // Конфигурация по умолчанию
-//     httpd_handle_t server = NULL;
-
-//     // Запуск сервера
-//     if (httpd_start(&server, &config) == ESP_OK)
-//     {
-//         ESP_LOGI(TAG, "Веб-сервер запущен на порту %d", config.server_port);
-//         // Здесь будет регистрация обработчиков (URI)
-//     }
-//     else
-//     {
-//         ESP_LOGE(TAG, "Не удалось запустить веб-сервер");
-//         return NULL;
-//     }
-//     return server;
-// }
 
 /* Остановка веб-сервера */
 void stop_webserver(httpd_handle_t server)
@@ -456,6 +442,27 @@ static const httpd_uri_t root_uri = {
     .method = HTTP_GET,
     .handler = root_get_handler,
     .user_ctx = NULL};
+
+/* обработчик запроса для пульсоксиметра */
+static esp_err_t pulse_get_handler(httpd_req_t *req)
+{
+    float oxygen = oxygen_reading.oxygen;
+    float pulse = oxygen_reading.heart_rate;
+    // uint64_t time = oxygen_reading.timestamp_us;
+
+    char resp[128];
+    int n = snprintf(resp, sizeof(resp),
+                     "Насыщение кислородом : %5.2f. пульс : %6.1f",
+                     oxygen, pulse);
+    if (n < 0 || n >= (int)sizeof(resp))
+    {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_send(req, resp, n);
+    return ESP_OK;
+}
 
 /* Обработчик GET-запроса для "/led" */
 static esp_err_t led_get_handler(httpd_req_t *req)
@@ -493,6 +500,12 @@ static const httpd_uri_t led_uri = {
     .handler = led_get_handler,
     .user_ctx = NULL};
 
+static const httpd_uri_t oxygen_uri = {
+    .uri = "/oxygen",
+    .method = HTTP_GET,
+    .handler = pulse_get_handler,
+    .user_ctx = NULL};
+
 httpd_handle_t start_webserver(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
@@ -503,6 +516,7 @@ httpd_handle_t start_webserver(void)
         // Регистрация всех обработчиков
         httpd_register_uri_handler(server, &root_uri);
         httpd_register_uri_handler(server, &led_uri);
+        httpd_register_uri_handler(server, &oxygen_uri);
 
         ESP_LOGI(TAG, "Запущен Web-сервер  на порту %d", config.server_port);
 
@@ -512,12 +526,43 @@ httpd_handle_t start_webserver(void)
 }
 
 /* ==================================================================
+    Настройка i2C
+ * =================================================================== */
+
+void setup_i2c()
+{
+    i2c_master_bus_config_t bus_cfg = {
+        .i2c_port = I2C_NUM_0,
+        .sda_io_num = 21,
+        .scl_io_num = 22,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
+    };
+    i2c_master_bus_handle_t bus;
+    ESP_ERROR_CHECK(i2c_new_master_bus(&bus_cfg, &bus));
+
+    /* Проверяем наличие периферийных устройств */
+    esp_err_t err = pulsoximeter_init(bus);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE("APP", "Пульсоксиметр не найден: %s", esp_err_to_name(err));
+    }
+    else
+    {
+        // пульсокисметр найден и инициализирован
+        HW_MAX30102 = 1;
+    }
+}
+
+/* ==================================================================
  *  Точка входа
  * ================================================================== */
 
 void app_main(void)
 {
     configure_led();
+    setup_i2c();
 
     /* Задачу индикации запускаем ДО Wi-Fi, чтобы она была готова
        принимать уведомления об ошибках. */
@@ -542,6 +587,26 @@ void app_main(void)
     /* Основной цикл: мигаем индикатором в соответствии с состоянием */
     while (1)
     {
+        // загрузка текущих данных из пульсоксиметра
+        pulsoximeter_get_reading(&oxygen_reading);
+        if (oxygen_reading.valid)
+        {
+            // Текущие данные считаны, могут быть отправлены на сервер по запросу
+            ESP_LOGI("APP", "SpO2 = %.1f %%  (t=%lld us)", oxygen_reading.oxygen, oxygen_reading.timestamp_us);
+        }
+        else if (oxygen_reading.error == ESP_ERR_PULSOX_FIFO_EMPTY)
+        {
+            // штатная ситуация: данных ещё нет
+        }
+        else if (oxygen_reading.error == ESP_ERR_PULSOX_SIGNAL_INVALID)
+        {
+            ESP_LOGW("APP", "No finger / weak signal");
+        }
+        else
+        {
+            ESP_LOGE("APP", "Read error: %s", esp_err_to_name(oxygen_reading.error));
+        }
+
         blink_led();
         s_led_state = !s_led_state;
         vTaskDelay(pdMS_TO_TICKS(CONFIG_BLINK_PERIOD));
