@@ -426,6 +426,7 @@ static const char *html_page =
     "<!DOCTYPE html><html><head><title>ESP32 Web Server</title></head>"
     "<body><h1>ESP32 Web Server</h1>"
     "<p>Светодиод: <a href=\"/led?state=on\">ВКЛ</a> | <a href=\"/led?state=off\">ВЫКЛ</a></p>"
+    <p>OxyGen: <a href=\"/oxygen\">Read GY-MAX30102L</a><p>"
     "</body></html>";
 
 /* Обработчик GET-запроса для "/" */
