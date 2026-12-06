@@ -83,7 +83,7 @@ static esp_err_t bme280_read_fifo_sample(uint32_t *red, uint32_t *ir)
     return ESP_OK;
 }
 
-/* ===================  Фунуции API =================== */
+/* ===================  Функции API =================== */
 
 // Возвращает ESP_OK при обнаружении ченсора bme280, иначе — ESP_ERR_BME280_NOT_FOUND
 esp_err_t bme280_init(i2c_master_bus_handle_t bus_handle)
@@ -170,4 +170,11 @@ esp_err_t bme280_init(i2c_master_bus_handle_t bus_handle)
 // Заполняет reading. Если данных нет — valid = false, error = ESP_ERR_BME280_FIFO_EMPTY
 void bme280_get_reading(bme280_reading_t *reading)
 {
+}
+
+// программный сброс сенсора, в соответствии с документацией Bosh пишем
+// хардкорное значение
+void bme280_reset()
+{
+    bme280_write_reg(REG_RESET, 0xB6);
 }

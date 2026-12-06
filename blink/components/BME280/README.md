@@ -21,6 +21,10 @@ typedef struct
 // Возвращает ESP_OK при обнаружении ченсора bme280, иначе — ESP_ERR_BME280_NOT_FOUND
 esp_err_t bme280_init(i2c_master_bus_handle_t bus_handle);
 
+// Программный сброс сенсора, в соответствии с документацией Bosh пишем
+// хардкорное значение
+void bme280_reset();
+
 // Заполняет reading. Если данных нет — valid = false, error = ESP_ERR_BME280_FIFO_EMPTY
 void bme280_get_reading(pulseoximeter_reading_t *reading);
 
