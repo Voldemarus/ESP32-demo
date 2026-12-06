@@ -7,6 +7,7 @@ idf_component_register(
 
     REQUIRES
         pulsoximeter
+        BME280          # датчик температуры/давления/влажности
         esp_common
 	esp_gdbstub	# поддержка отладчика без JTAG
         esp_libc        # базовая C-библиотека (заменяет newlib)

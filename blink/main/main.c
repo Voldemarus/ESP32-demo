@@ -36,6 +36,7 @@
 #include "driver/i2c_master.h"
 
 #include "PulsOximeter.h"
+#include "BME280.h"
 
 static const char *TAG = "Dushnila";
 
@@ -426,7 +427,7 @@ static const char *html_page =
     "<!DOCTYPE html><html><head><title>ESP32 Web Server</title></head>"
     "<body><h1>ESP32 Web Server</h1>"
     "<p>Светодиод: <a href=\"/led?state=on\">ВКЛ</a> | <a href=\"/led?state=off\">ВЫКЛ</a></p>"
-    <p>OxyGen: <a href=\"/oxygen\">Read GY-MAX30102L</a><p>"
+    "<p>OxyGen: <a href=\"/oxygen\">Read GY-MAX30102L</a><p>"
     "</body></html>";
 
 /* Обработчик GET-запроса для "/" */
@@ -540,11 +541,33 @@ void setup_i2c()
         .glitch_ignore_cnt = 7,
         .flags.enable_internal_pullup = true,
     };
+
     i2c_master_bus_handle_t bus;
     ESP_ERROR_CHECK(i2c_new_master_bus(&bus_cfg, &bus));
+    ESP_LOGI("SCAN", "###### Scan started!");
+    for (uint8_t addr = 1; addr < 127; addr++)
+    {
+        if (i2c_master_probe(bus, addr, 50) == ESP_OK)
+        {
+            ESP_LOGI("SCAN", ">>> Found I2C device at 0x%02X", addr);
+        }
+    }
+
+    ESP_LOGI("SCAN", "###### Scan finished!");
 
     /* Проверяем наличие периферийных устройств */
-    esp_err_t err = pulsoximeter_init(bus);
+    esp_err_t err = 0;
+    err = bme280_init(bus);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "BME280 не найден: %s", esp_err_to_name(err));
+    }
+    else
+    {
+        HW_BME_280 = 1;
+    }
+
+    err = pulsoximeter_init(bus);
     if (err != ESP_OK)
     {
         ESP_LOGE("APP", "Пульсоксиметр не найден: %s", esp_err_to_name(err));

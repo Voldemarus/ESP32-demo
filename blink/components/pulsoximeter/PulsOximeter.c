@@ -14,8 +14,6 @@
 #include <string.h>
 #include <math.h>
 
-static const char *TAG = "PULSOX";
-
 // ---- Регистры MAX30102 ----
 #define MAX30102_ADDR 0x57
 #define REG_FIFO_WR_PTR 0x04
@@ -47,6 +45,7 @@ typedef struct
     int64_t ts;
 } pulse_sample_t;
 
+static const char *TAG = "GY-MAX30102";
 static i2c_master_dev_handle_t s_dev = NULL;
 
 static pulse_sample_t s_samples[PULSE_WIN];
@@ -99,6 +98,7 @@ static void reset_state(void)
 
 esp_err_t pulsoximeter_init(i2c_master_bus_handle_t bus_handle)
 {
+    ESP_LOGI(TAG, ">>> pulsoximeter_init started!");
     if (bus_handle == NULL)
         return ESP_ERR_INVALID_ARG;
 
@@ -108,7 +108,7 @@ esp_err_t pulsoximeter_init(i2c_master_bus_handle_t bus_handle)
         i2c_device_config_t cfg = {
             .dev_addr_length = I2C_ADDR_BIT_LEN_7,
             .device_address = MAX30102_ADDR,
-            .scl_speed_hz = 400000,
+            .scl_speed_hz = 100000, // стандартная скорость - 100 KHz
         };
         esp_err_t err = i2c_master_bus_add_device(bus_handle, &cfg, &s_dev);
         if (err != ESP_OK)
@@ -117,6 +117,7 @@ esp_err_t pulsoximeter_init(i2c_master_bus_handle_t bus_handle)
             return err;
         }
     }
+    ESP_LOGI(TAG, ">>> pulsoximeter_init found on bus!");
 
     // 2) Проверка PART_ID
     uint8_t part_id = 0;
@@ -130,6 +131,7 @@ esp_err_t pulsoximeter_init(i2c_master_bus_handle_t bus_handle)
         ESP_LOGE(TAG, "wrong PART_ID 0x%02X", part_id);
         return ESP_ERR_PULSOX_NOT_FOUND;
     }
+    ESP_LOGI(TAG, ">>> pulsoximeter_PartID found and checked!");
 
     // 3) Software reset и ожидание готовности
     if (max30102_write_reg(REG_MODE_CONFIG, 0x40) != ESP_OK)
@@ -141,14 +143,19 @@ esp_err_t pulsoximeter_init(i2c_master_bus_handle_t bus_handle)
             break;
         vTaskDelay(pdMS_TO_TICKS(2));
     }
+    ESP_LOGI(TAG, ">>> pulsoximeterreset passed!");
 
     // 4) FIFO: 4-sample averaging, rollover enabled
     if (max30102_write_reg(REG_FIFO_CONFIG, 0x50) != ESP_OK)
         return ESP_ERR_PULSOX_NOT_FOUND;
 
+    ESP_LOGI(TAG, ">>> pulsoximeterrollover enambled!");
+
     // 5) SpO2 config: ADC 4096nA, 100 Hz, 411 us (18 bit)
     if (max30102_write_reg(REG_SPO2_CONFIG, (1 << 5) | (1 << 2) | 0x03) != ESP_OK)
         return ESP_ERR_PULSOX_NOT_FOUND;
+
+    ESP_LOGI(TAG, ">>> pulsoximeterADC configured!");
 
     // 6) LED current ~7 mA
     if (max30102_write_reg(REG_LED1_PA, 0x24) != ESP_OK)
@@ -156,12 +163,16 @@ esp_err_t pulsoximeter_init(i2c_master_bus_handle_t bus_handle)
     if (max30102_write_reg(REG_LED2_PA, 0x24) != ESP_OK)
         return ESP_ERR_PULSOX_NOT_FOUND;
 
+    ESP_LOGI(TAG, ">>> pulsoximeter LED current set!");
+
     // 7) SpO2 mode (RED + IR) и очистка FIFO
     if (max30102_write_reg(REG_MODE_CONFIG, 0x03) != ESP_OK)
         return ESP_ERR_PULSOX_NOT_FOUND;
     max30102_write_reg(REG_FIFO_WR_PTR, 0x00);
     max30102_write_reg(REG_OVF_COUNTER, 0x00);
     max30102_write_reg(REG_FIFO_RD_PTR, 0x00);
+
+    ESP_LOGI(TAG, ">>> pulsoximeter configuration set!");
 
     reset_state();
     ESP_LOGI(TAG, "MAX30102 initialized (PART_ID=0x%02X)", part_id);
