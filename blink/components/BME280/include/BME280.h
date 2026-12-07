@@ -14,7 +14,7 @@
 
 // Собственные коды ошибок компонента (вне системного диапазона ESP-IDF)
 #define ESP_ERR_BME280_NOT_FOUND (ESP_ERR_INVALID_STATE)         // сенсор не отвечает / неверный PART_ID
-#define ESP_ERR_BME280_FIFO_EMPTY (ESP_ERR_NOT_FOUND)            // в FIFO пока нет данных
+#define ESP_ERR_BME280_READ_ERROR (ESP_ERR_NOT_FOUND)            // ошибка чтения данных
 #define ESP_ERR_BME280_NOT_INITIALIZED (ESP_ERR_INVALID_STATE)   // init() не вызывался
 #define ESP_ERR_BME280_SIGNAL_INVALID (ESP_ERR_INVALID_RESPONSE) // AC-компонента слишком мала (нет пальца)
 
@@ -28,6 +28,8 @@ typedef struct
     esp_err_t error;      // ESP_OK или причина ошибки
     float temperature;    // температура (-273, если нет данных)
     float humidity;       // влажность, (-1, если нет данных)
+    float pressure_pa;    // давление в Паскалях
+    float pressure_nmg;   // давление в милиметрах ртутного столюа
     int64_t timestamp_us; // метка времени последнего образца
 } bme280_reading_t;
 
@@ -38,5 +40,5 @@ esp_err_t bme280_init(i2c_master_bus_handle_t bus_handle);
 // хардкорное значение
 void bme280_reset();
 
-    // Заполняет reading. Если данных нет — valid = false, error = ESP_ERR_BME280_FIFO_EMPTY
-    void bme280_get_reading(bme280_reading_t *reading);
+// Заполняет reading. Если данных нет — valid = false, error = ESP_ERR_BME280_READ_ERROR
+void bme280_get_reading(bme280_reading_t *reading);
