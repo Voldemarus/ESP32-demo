@@ -565,6 +565,10 @@ void setup_i2c()
     else
     {
         HW_BME_280 = 1;
+        // контрольный запрос данных от сенсора
+        bme280_reading_t reading;
+        bme280_get_reading(&reading);
+        
     }
 
     err = pulsoximeter_init(bus);

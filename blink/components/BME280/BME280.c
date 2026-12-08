@@ -24,26 +24,51 @@ static i2c_master_dev_handle_t s_dev = NULL;
 
 #define REG_PART_ID 0xFF
 
-// Решистры, специфичные для BME280
-#define REG_HUM_LSB 0xFE
-#define REG_HUM_MSB 0xFD
-#define REG_TMP_XLSB 0XFC
-#define REG_TMP_LSB 0xFB
-#define REG_TMP_MSB 0xFA
-#define REG_PRESS_XLSB 0xF9
-#define REg_PRESS_LSB 0xF8
-#define REG_PRESS_MSB 0xF7
-#define REG_CONFIG 0xF5
-#define REG_CTRL_MEAS 0xF4
-#define REG_STATUS 0xF3 // Measuring - Bit3 im_update - Bit0
-#define REG_CTRL_NUM 0xF2
-#define REG_CALIB_26 0xE1 // Калибровочные данные вторая часть
-#define REG_CALIB_41 0xF0
-#define REG_RESET 0xE0
-#define REG_ID 0xD0      // Идентификатор чипа
-#define REG_CALIB_0 0x88 // Калибровочные данные первая часть
-#define REG_CALIB_25 0xA1
+// ============================================================
+//  Регистры данных (data registers)
+// ============================================================
+#define REG_HUM_LSB 0xFE    // Влажность, младший байт (XLSB-подобный регистр hum[7:0])
+#define REG_HUM_MSB 0xFD    // Влажность, старший байт hum[15:8]
+#define REG_TMP_XLSB 0xFC   // Температура, XLSB — младшие 4 бита (temp[3:0] в старшей тетраде)
+#define REG_TMP_LSB 0xFB    // Температура, LSB — temp[11:4]
+#define REG_TMP_MSB 0xFA    // Температура, MSB — temp[19:12]
+#define REG_PRESS_XLSB 0xF9 // Давление, XLSB — младшие 4 бита (press[3:0] в старшей тетраде)
+#define REG_PRESS_LSB 0xF8  // Давление, LSB — press[11:4]
+#define REG_PRESS_MSB 0xF7  // Давление, MSB — press[19:12]
 
+// ============================================================
+//  Регистры конфигурации и управления
+// ============================================================
+#define REG_CONFIG 0xF5    // Конфигурация: t_sb[7:5], filter[4:2], spi3w_en[0]
+#define REG_CTRL_MEAS 0xF4 // Управление: osrs_t[7:5], osrs_p[4:2], mode[1:0]
+#define REG_STATUS 0xF3    // Статус: bit3 = measuring, bit0 = im_update
+#define REG_CTRL_HUM 0xF2  // Управление влажностью: osrs_h[2:0]
+#define REG_RESET 0xE0     // Soft-reset: записать 0xB6 (остальное игнорируется)
+
+// ============================================================
+//  Идентификация чипа
+// ============================================================
+#define REG_ID 0xD0 // Chip ID: 0x60 = BME280, 0x58 = BMP280
+
+// ============================================================
+//  Блок 1 калибровки: 0x88..0xA1 (26 байт)
+//  Содержит: dig_T1..dig_T3 (0x88..0x8D),
+//            dig_P1..dig_P9 (0x8E..0x9F),
+//            reserved       (0xA0),
+//            dig_H1         (0xA1)
+// ============================================================
+#define REG_CALIB_0 0x88   // Начало блока 1 (младший байт dig_T1)
+#define REG_CALIB_0_LEN 26 // Длина блока 1: 0xA1 - 0x88 + 1 = 26 байт
+#define REG_CALIB_H1 0xA1  // Отдельный 8-битный регистр dig_H1 (внутри блока 1)
+
+// ============================================================
+//  Блок 2 калибровки: 0xE1..0xE7 (7 байт)
+//  Содержит: dig_H2 (0xE1..0xE2), dig_H3 (0xE3),
+//            dig_H4/dig_H5 (0xE4..0xE6, общий байт 0xE5),
+//            dig_H6 (0xE7)
+// ============================================================
+#define REG_CALIB_H 0xE1  // Начало блока 2 (младший байт dig_H2)
+#define REG_CALIB_H_LEN 7 // Длина блока 2: 0xE7 - 0xE1 + 1 = 7 байт
 // Всего присутствует 42 регистра с калибровочными данными. Доступны только в режиме READ ONLY
 
 // Идентификатор PART ID - семейство чипов
@@ -73,15 +98,14 @@ typedef struct
     int16_t dig_P8;
     int16_t dig_P9;
 
-    uint16_t dig_H1;
+    uint8_t dig_H1;
     int16_t dig_H2;
-    int16_t dig_H3;
+    uint8_t dig_H3;
     int16_t dig_H4;
     int16_t dig_H5;
-    int16_t dig_H6;
+    int8_t dig_H6;
 
-    int32_t t_fine; // обновляется при расчете T
-
+    int32_t t_fine; // общий для T/P/H
 } bme280_calib_data_t;
 
 bme280_calib_data_t calibration_data;
@@ -115,7 +139,7 @@ void bme280_parse_calibration_data(bme280_calib_data_t *cal, const uint8_t p1[26
     cal->dig_T3 = (uint16_t)(p1[5] << 8 | p1[4]);
 
     cal->dig_P1 = (uint16_t)(p1[7] << 8 | p1[6]);
-    cal->dig_P2 = (uint16_t)(p1[9] << 8 | p1[8]);
+    cal->dig_P2 = (int16_t)((uint16_t)p1[9] << 8 | p1[8]);
     cal->dig_P3 = (uint16_t)(p1[11] << 8 | p1[10]);
     cal->dig_P4 = (uint16_t)(p1[13] << 8 | p1[12]);
     cal->dig_P5 = (uint16_t)(p1[15] << 8 | p1[14]);
@@ -128,8 +152,8 @@ void bme280_parse_calibration_data(bme280_calib_data_t *cal, const uint8_t p1[26
     cal->dig_H2 = (uint16_t)(p2[1] << 8 | p2[0]);
     cal->dig_H3 = p2[2];
 
-    cal->dig_H4 = (uint16_t)(((int8_t)p2[3] << 4 | (p2[4] & 0x0f)));
-    cal->dig_H4 = (uint16_t)(((int8_t)p2[5] << 4 | (p2[4] >> 4)));
+    cal->dig_H4 = (int16_t)(((int8_t)p2[3] << 4) | (p2[4] & 0x0F));
+    cal->dig_H5 = (int16_t)(((int8_t)p2[5] << 4) | (p2[4] >> 4));
     cal->dig_H6 = (int8_t)p2[6];
 }
 
@@ -147,6 +171,8 @@ int32_t bme280_compensate_T(bme280_calib_data_t *cal, int32_t adc_T)
            14;
     cal->t_fine = var1 + var2;
     T = (cal->t_fine * 5 + 128) >> 8;
+
+    ESP_LOGI(TAG, "t_fine = %ld", (long)cal->t_fine);
     return T;
 }
 
@@ -155,7 +181,7 @@ int32_t bme280_compensate_T(bme280_calib_data_t *cal, int32_t adc_T)
 // Por ejemplo: 25907200 / 256 = 101200 Па = 1012 гПа
 uint32_t bme280_compensate_P(bme280_calib_data_t *cal, int32_t adc_P)
 {
-    int64_t var1, var2, p, pp;
+    int64_t var1, var2, p;
     var1 = ((int64_t)cal->t_fine) - 128000;
     var2 = var1 * var1 * (int64_t)cal->dig_P6;
     var2 += ((var1 * (int64_t)cal->dig_P5) << 17);
@@ -166,13 +192,19 @@ uint32_t bme280_compensate_P(bme280_calib_data_t *cal, int32_t adc_P)
 
     if (var1 == 0)
     {
-        return 0; // при поврежденных калибровках предотвращаем креш при делении на ноль
+        return 0;
     }
     p = 1048576 - adc_P;
     p = (((p << 31) - var2) * 3125) / var1;
-    pp = p >> 13;
-    var1 = (((int64_t)cal->dig_P9) * pp * pp) >> 25;
+
+    var1 = (((int64_t)cal->dig_P9) * (p >> 13) * (p >> 13)) >> 25;
+    var2 = (((int64_t)cal->dig_P8) * p) >> 19; // ✅ ДОБАВЛЕНО
+
     p = ((p + var1 + var2) >> 8) + (((int64_t)cal->dig_P7) << 4);
+
+    ESP_LOGI(TAG, "P: var1=%lld var2=%lld p=%lld → q24=%lu",
+             (long long)var1, (long long)var2, (long long)p, (unsigned long)(uint32_t)p);
+
     return (uint32_t)p;
 }
 
@@ -277,35 +309,52 @@ esp_err_t bme280_init(i2c_master_bus_handle_t bus_handle)
     ESP_LOGI(TAG, ">>> bme280 reset passed!");
 
     // 4. Считываем калибровочные данные сенсора
-    uint8_t calib_part1[26];
-    uint8_t calib_part2[7];
 
-    if (bme280_packet_read(REG_CALIB_0, calib_part1, REG_CALIB_25 - REG_CALIB_0) != ESP_OK)
+    uint8_t calib_part1[REG_CALIB_0_LEN]; // 26 байт
+    uint8_t calib_part2[REG_CALIB_H_LEN]; // 7 байт
+
+    if (bme280_packet_read(REG_CALIB_0, calib_part1, REG_CALIB_0_LEN) != ESP_OK)
     {
-        ESP_LOGI(TAG, "Cannot load calibrated daata. part 1.");
+        ESP_LOGE(TAG, "Cannot load calibration part 1");
+        return ESP_ERR_BME280_READ_ERROR;
     }
-    if (bme280_packet_read(REG_CALIB_26, calib_part1, REG_CALIB_41 - REG_CALIB_26) != ESP_OK)
+    if (bme280_packet_read(REG_CALIB_H, calib_part2, REG_CALIB_H_LEN) != ESP_OK)
     {
-        ESP_LOGI(TAG, "Cannot load calibrated daata. part 2.");
+        ESP_LOGE(TAG, "Cannot load calibration part 2");
+        return ESP_ERR_BME280_READ_ERROR;
     }
-    else
+    // перегрузка сырых калибровочных данных в структуру
+    bme280_parse_calibration_data(&calibration_data, calib_part1, calib_part2);
+
+    ESP_LOGI(TAG, "T1=%u T2=%d T3=%d P1=%u P2=%d P9=%d H1=%u H2=%d H3=%u H4=%d H5=%d H6=%d",
+             calibration_data.dig_T1, calibration_data.dig_T2, calibration_data.dig_T3,
+             calibration_data.dig_P1, calibration_data.dig_P2, calibration_data.dig_P9,
+             calibration_data.dig_H1, calibration_data.dig_H2, calibration_data.dig_H3,
+             calibration_data.dig_H4, calibration_data.dig_H5, calibration_data.dig_H6);
+
+    // 4.1. Проверка валидности калибровочных данных
+    if (calibration_data.dig_P1 < 30000 || calibration_data.dig_P1 > 40000)
     {
-        // перегрузка сырых калибровочных данных в структуру
-        bme280_parse_calibration_data(&calibration_data, calib_part1, calib_part2);
+        ESP_LOGE(TAG, "Ошибочные калибровочные данные в сенсоре - P1 = 0x%0X", calibration_data.dig_P1);
+    }
+    if (calibration_data.dig_H1 == 0 || calibration_data.dig_H1 == 0xFF)
+    {
+        ESP_LOGE(TAG, "Ошибочные калибровочные данные в сенсоре - H1 = 0x%0X", calibration_data.dig_H1);
     }
 
     // 5. Настройка коэффициентов усреднения для измеряемых параметров
-    if (bme280_write_reg(REG_CTRL_NUM, 0x01) != ESP_OK)
-    { // Hx1
-        ESP_LOGE(TAG, "Cannot set up Humidity parameter");
+    // ВАЖНО: ctrl_hum (0xF2) применяется только при следующей записи в ctrl_meas (0xF4).
+    if (bme280_write_reg(REG_CTRL_HUM, 0x01) != ESP_OK)
+    { // osrs_h = 001 (x1)
+        ESP_LOGE(TAG, "Cannot set up Humidity oversampling");
         return ESP_ERR_BME280_NOT_INITIALIZED;
     }
     else
     {
-        // теперь устанавливаем параметры температцры и давления
-        if (bme280_write_reg(REG_CTRL_MEAS, 0x27) != ESP_OK)
-        { // Tx1, Px1, Normal mode
-            ESP_LOGE(TAG, "Cannot set up Remperature and Pressure parameters");
+        // osrs_t = 001 (x1), osrs_p = 001 (x1), mode = 01 (Forced, одно измерение)
+        if (bme280_write_reg(REG_CTRL_MEAS, 0x25) != ESP_OK)
+        {
+            ESP_LOGE(TAG, "Cannot set up Temperature and Pressure oversampling");
             return ESP_ERR_BME280_NOT_INITIALIZED;
         }
     }
@@ -320,6 +369,11 @@ esp_err_t bme280_init(i2c_master_bus_handle_t bus_handle)
 void bme280_get_reading(bme280_reading_t *reading)
 {
 
+    // однокартное измерение в режиме forced mode. Для снижения влияния
+    // самонагрева датчика при постоянном измерении
+    bme280_write_reg(REG_CTRL_MEAS, 0x25); // osrs_t=x1, osrs_p=x1, mode=01 (Forced)
+    vTaskDelay(pdMS_TO_TICKS(10));         // дать время на измерение
+
     // считываем данные из сенсора
     uint8_t raw[8] = {0};
     if (bme280_packet_read(REG_PRESS_MSB, raw, 8) != ESP_OK)
@@ -329,6 +383,9 @@ void bme280_get_reading(bme280_reading_t *reading)
         return;
     }
 
+    ESP_LOGI(TAG, "raw: %02X %02X %02X %02X %02X %02X %02X %02X",
+             raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]);
+
     // извлекаем параметры из пришедщего пакета
     int32_t adc_P = ((uint32_t)raw[0] << 12) | ((uint32_t)raw[1] << 4) | (raw[2] >> 4);
     int32_t adc_T = ((uint32_t)raw[3] << 12) | ((uint32_t)raw[4] << 4) | (raw[5] >> 4);
@@ -336,20 +393,36 @@ void bme280_get_reading(bme280_reading_t *reading)
 
     // расчет компенсаторных поправок сырого вывода из кристалла
     int32_t temp_c100 = bme280_compensate_T(&calibration_data, adc_T);
+
+    ESP_LOGI(TAG, "before P: t_fine=%ld P1=%u P2=%d P9=%d",
+             (long)calibration_data.t_fine,
+             calibration_data.dig_P1, calibration_data.dig_P2, calibration_data.dig_P9);
+
     uint32_t press_q24 = bme280_compensate_P(&calibration_data, adc_P);
     uint32_t hum_q22 = bme280_compensate_H(&calibration_data, adc_H);
 
-    // Конвертация в нормлаьные единицы
-    uint32_t press_pa = press_q24 >> 8;            // переаод авления в паскали
+    // Конвертация в нормальные единицы
+    uint64_t press_pa = press_q24 >> 8;            // переаод авления в паскали
     uint32_t press_nmg = (press_pa * 100) / 13332; // кузявные мм.рт.ст.
     uint32_t hum_x100 = (hum_q22 * 100) >> 10;     // вланость в сотых долях процента
 
-    ESP_LOGI(TAG, "T: %ld.%02ld C | P: %lu Па (%lu мм,рт.ст.) | H: %lu.%02lu %%",
-             temp_c100 / 100, labs(temp_c100 % 100),
-             press_pa, press_nmg,
-             hum_x100 / 100, hum_x100 % 100);
+    ESP_LOGI(TAG, "q24=%lu pa=%lu nmg=%lu q22=%lu x100=%lu",
+             (unsigned long)press_q24, (unsigned long)press_pa,
+             (unsigned long)press_nmg, (unsigned long)hum_q22,
+             (unsigned long)hum_x100);
 
-    // формируем пакет для обработки
+    ESP_LOGI(TAG, "T: %ld.%02ld C | P: %lu Па (%lu мм,рт.ст.) | H: %lu.%02lu %%",
+             (long)(temp_c100 / 100), labs(temp_c100 % 100),
+             (unsigned long)press_pa, (unsigned long)press_nmg,
+             (unsigned long)(hum_x100 / 100), (unsigned long)(hum_x100 % 100));
+
+    // формируем выходной пакет для обработки
+    reading->error = ESP_OK;
+    reading->valid = true;
+    reading->temperature = temp_c100 / 100.0f;
+    reading->humidity = hum_x100 / 100.0f;
+    reading->pressure_nmg = press_nmg;
+    reading->pressure_pa = press_pa;
 }
 
 // программный сброс сенсора, в соответствии с документацией Bosh пишем
