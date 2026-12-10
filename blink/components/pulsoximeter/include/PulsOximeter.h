@@ -21,6 +21,10 @@
 #define ESP_ERR_PULSOX_NOT_INITIALIZED (ESP_ERR_INVALID_STATE)   // init() не вызывался
 #define ESP_ERR_PULSOX_SIGNAL_INVALID (ESP_ERR_INVALID_RESPONSE) // AC-компонента слишком мала (нет пальца)
 
+// Пин для сигнала INT пульсоксиметра, применяется для получения данных
+// по готовности устройства
+#define PULSOXIMETER_INT 27 //  16 для ESP32-S3
+
 typedef struct
 {
     bool valid;           // true, если SpO2 рассчитан корректно
