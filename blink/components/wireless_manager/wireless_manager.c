@@ -15,7 +15,11 @@ static bool s_web_running = false;
 
 static void on_wifi_connected(void) { led_indicator_set_wifi_connected(true); }
 static void on_wifi_disconnected(void) { led_indicator_set_wifi_connected(false); }
-static void on_wifi_error(int count) { led_indicator_report_error(count); }
+static void on_wifi_error(int count)
+{
+    ESP_LOGI("wireless", "on_wifi_error(%d) → led_indicator_report_error", count);
+    led_indicator_report_error(count);
+}
 
 /* ---------- Публичное API ---------- */
 

@@ -28,7 +28,7 @@
 
 static const char *TAG = "Dushnila";
 
-#define BLINK_GPIO   CONFIG_BLINK_GPIO
+#define BLINK_GPIO CONFIG_BLINK_GPIO
 #define BLINK_GPIO_2 CONFIG_BLINK_GPIO_2
 
 #ifndef FIRMWARE_VERSION
@@ -51,7 +51,7 @@ static const char *TAG = "Dushnila";
 
 /* Конфигурация подключенного оборудования */
 static uint8_t HW_BME_280 = 0;
-static uint8_t HW_SGD40   = 0;
+static uint8_t HW_SGD40 = 0;
 static uint8_t HW_MAX30102 = 0;
 
 static pulseoximeter_reading_t oxygen_reading;
@@ -77,18 +77,18 @@ int scan_i2c_bus(const char *bus_name, i2c_master_bus_handle_t bus)
 static void setup_i2c(void)
 {
     i2c_master_bus_config_t bus_cfg = {
-        .i2c_port          = I2C_NUM_0,
-        .sda_io_num        = 21,
-        .scl_io_num        = 22,
-        .clk_source        = I2C_CLK_SRC_DEFAULT,
+        .i2c_port = I2C_NUM_0,
+        .sda_io_num = 21,
+        .scl_io_num = 22,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
         .glitch_ignore_cnt = 7,
         .flags.enable_internal_pullup = true,
     };
     i2c_master_bus_config_t pulse_bus_cfg = {
-        .i2c_port          = I2C_NUM_1,
-        .sda_io_num        = 25,
-        .scl_io_num        = 26,
-        .clk_source        = I2C_CLK_SRC_DEFAULT,
+        .i2c_port = I2C_NUM_1,
+        .sda_io_num = 25,
+        .scl_io_num = 26,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
         .glitch_ignore_cnt = 7,
         .flags.enable_internal_pullup = true,
     };
@@ -109,7 +109,7 @@ static void setup_i2c(void)
     {
         HW_BME_280 = 1;
         bme280_reading_t r;
-        bme280_get_reading(&r);   /* контрольный запрос */
+        bme280_get_reading(&r); /* контрольный запрос */
     }
 
     if (pulsoximeter_init(pulse_bus) != ESP_OK)
@@ -126,9 +126,10 @@ static void setup_i2c(void)
 
 static bool get_oxygen_cb(float *oxygen, float *pulse)
 {
-    if (!oxygen_reading.valid) return false;
+    if (!oxygen_reading.valid)
+        return false;
     *oxygen = oxygen_reading.oxygen;
-    *pulse  = oxygen_reading.heart_rate;
+    *pulse = oxygen_reading.heart_rate;
     return true;
 }
 
@@ -139,25 +140,24 @@ void app_main(void)
     setup_i2c();
 
     wireless_manager_config_t wcfg = {
-        .ssid             = CONFIG_WIFI_NAME,
-        .password         = CONFIG_WIFI_PASSWORD,
-        .mdns_hostname    = MDNS_HOSTNAME,
-        .mdns_instance    = MDNS_INSTANCE,
+        .ssid = CONFIG_WIFI_NAME,
+        .password = CONFIG_WIFI_PASSWORD,
+        .mdns_hostname = MDNS_HOSTNAME,
+        .mdns_instance = MDNS_INSTANCE,
         .firmware_version = FIRMWARE_VERSION,
-        .web_port         = 80,
-        .has_bme280       = (HW_BME_280  != 0),
-        .has_sgd40        = (HW_SGD40    != 0),
-        .has_max30102     = (HW_MAX30102 != 0),
-        .indicator_gpio   = BLINK_GPIO,
+        .web_port = 80,
+        .has_bme280 = (HW_BME_280 != 0),
+        .has_sgd40 = (HW_SGD40 != 0),
+        .has_max30102 = (HW_MAX30102 != 0),
+        .indicator_gpio = BLINK_GPIO,
         .error_blink_gpio = BLINK_GPIO_2,
-        .blink_period_ms  = CONFIG_BLINK_PERIOD,
-        .get_oxygen       = get_oxygen_cb,
+        .blink_period_ms = CONFIG_BLINK_PERIOD,
+        .get_oxygen = get_oxygen_cb,
     };
 
     if (wireless_manager_start(&wcfg) != ESP_OK)
     {
         ESP_LOGE(TAG, "Wireless init failed — LED error indication only");
-        return;   /* err_blink_task и led_toggle продолжают работать */
     }
 
     /* ---------- основной цикл: только датчики ---------- */

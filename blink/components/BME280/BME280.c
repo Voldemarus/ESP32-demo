@@ -14,6 +14,8 @@
 #include <string.h>
 #include <math.h>
 
+// #define BM280_DEBUG 0
+
 static const char *TAG = "BME280";
 static i2c_master_dev_handle_t s_dev = NULL;
 
@@ -171,8 +173,9 @@ int32_t bme280_compensate_T(bme280_calib_data_t *cal, int32_t adc_T)
            14;
     cal->t_fine = var1 + var2;
     T = (cal->t_fine * 5 + 128) >> 8;
-
+#ifdef BM280_DEBUG
     ESP_LOGI(TAG, "t_fine = %ld", (long)cal->t_fine);
+#endif
     return T;
 }
 
@@ -202,8 +205,10 @@ uint32_t bme280_compensate_P(bme280_calib_data_t *cal, int32_t adc_P)
 
     p = ((p + var1 + var2) >> 8) + (((int64_t)cal->dig_P7) << 4);
 
+#ifdef BM280_DEBUG
     ESP_LOGI(TAG, "P: var1=%lld var2=%lld p=%lld → q24=%lu",
              (long long)var1, (long long)var2, (long long)p, (unsigned long)(uint32_t)p);
+#endif
 
     return (uint32_t)p;
 }
@@ -383,8 +388,10 @@ void bme280_get_reading(bme280_reading_t *reading)
         return;
     }
 
+#ifdef BM280_DEBUG
     ESP_LOGI(TAG, "raw: %02X %02X %02X %02X %02X %02X %02X %02X",
              raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]);
+#endif
 
     // извлекаем параметры из пришедщего пакета
     int32_t adc_P = ((uint32_t)raw[0] << 12) | ((uint32_t)raw[1] << 4) | (raw[2] >> 4);
@@ -394,9 +401,11 @@ void bme280_get_reading(bme280_reading_t *reading)
     // расчет компенсаторных поправок сырого вывода из кристалла
     int32_t temp_c100 = bme280_compensate_T(&calibration_data, adc_T);
 
+#ifdef BM280_DEBUG
     ESP_LOGI(TAG, "before P: t_fine=%ld P1=%u P2=%d P9=%d",
              (long)calibration_data.t_fine,
              calibration_data.dig_P1, calibration_data.dig_P2, calibration_data.dig_P9);
+#endif
 
     uint32_t press_q24 = bme280_compensate_P(&calibration_data, adc_P);
     uint32_t hum_q22 = bme280_compensate_H(&calibration_data, adc_H);
@@ -406,10 +415,12 @@ void bme280_get_reading(bme280_reading_t *reading)
     uint32_t press_nmg = (press_pa * 100) / 13332; // кузявные мм.рт.ст.
     uint32_t hum_x100 = (hum_q22 * 100) >> 10;     // вланость в сотых долях процента
 
+#ifdef BM280_DEBUG
     ESP_LOGI(TAG, "q24=%lu pa=%lu nmg=%lu q22=%lu x100=%lu",
              (unsigned long)press_q24, (unsigned long)press_pa,
              (unsigned long)press_nmg, (unsigned long)hum_q22,
              (unsigned long)hum_x100);
+#endif
 
     ESP_LOGI(TAG, "T: %ld.%02ld C | P: %lu Па (%lu мм,рт.ст.) | H: %lu.%02lu %%",
              (long)(temp_c100 / 100), labs(temp_c100 % 100),
