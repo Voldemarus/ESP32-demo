@@ -28,20 +28,27 @@
 #define MAX30102_PART_ID 0x15
 
 // ---- Параметры алгоритма ----
-#define SAMPLE_RATE_HZ 25
+#define SAMPLE_RATE_HZ 33
 #define SAMPLE_PERIOD_US (1000000LL / SAMPLE_RATE_HZ)
 #define PULSE_WIN 256
-#define SPO2_WIN 100
+#define SPO2_WIN 200
 #define MIN_AC_AMPLITUDE 50
 #define MIN_AC_AMPLITUDE_FRAC 0.25f
-#define PEAK_MIN_INTERVAL_US 300000LL
+#define PEAK_MIN_INTERVAL_US 500000LL
 #define PEAK_MAX_INTERVAL_US 2000000LL
 #define MAX_PEAKS 8
 #define SPO2_MEDIAN_N 3
-#define SETTLE_SAMPLES 90
+#define SETTLE_SAMPLES 150 /* ~4.5 с при 33 Гц: переждать полный «звон» BPF           \
+                            * после ступеньки IR 680 → 122 000. С 90 (2.7 с)                   \
+                            * пики 12–30k ещё на спаде транзиента — детектор \
+                            * ловит шумовые вершины как пульс. */
 
 // ---- Детектирование пальца и таймаут BPM ----
-#define FINGER_MIN_IR_DC 50000
+#define FINGER_MIN_IR_DC 30000 /* FIX: 50000 было слишком высоко — пульсовая          \
+                                * волна иногда опускала IR до 47 000 → ложное        \
+                                * «Finger removed», сброс фильтра и settle.                        \
+                                * 30000 — надёжно отделяет «нет пальца» (~700–2000) \
+                                * от «палец на датчике» (50 000–125 000). */
 #define BPM_TIMEOUT_US (5 * 1000 * 1000)
 
 // ---- Отладочный вывод PPG (выключить в production!) ----
@@ -331,7 +338,7 @@ static void detect_peak(void)
     float ac_amp = mx - mn;
     if (ac_amp < 100.0f)
         return;
-    if (cur < 0.25f * ac_amp)
+    if (cur < 0.15f * ac_amp)
         return;
 
     /* 3) Отсечка слишком частых/пропущенных пиков */
@@ -419,7 +426,7 @@ static bool calc_spo2(float *spo2_out)
 
     float R = (ac_r / dc_r) / (ac_i / dc_i);
     float s = -45.060f * R * R + 30.354f * R + 94.845f;
-    if (R < 0.4f || R > 1.1f)
+    if (R < 0.4f || R > 0.9f)
         return false;
     if (s > 100.0f)
         s = 100.0f;

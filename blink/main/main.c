@@ -174,10 +174,19 @@ void app_main(void)
         //         }
         // #endif
         pulsoximeter_get_reading(&oxygen_reading);
-        if (oxygen_reading.valid && oxygen_reading.error == ESP_OK)
+        /* FIX: логируем SpO2 и BPM независимо. Раньше стояло `valid && ...`,
+         * и если SpO2 ещё не готов (транзиент BPF в окне SPO2_WIN),
+         * BPM (hr_valid) тоже не печатался, хотя был посчитан. */
+        if (oxygen_reading.valid)
         {
-            ESP_LOGI(TAG, "SpO2 = %.1f %%, BPM = %.1f  (t=%lld us)",
-                     oxygen_reading.oxygen, oxygen_reading.heart_rate,
+            ESP_LOGI(TAG, "SpO2 = %.1f %%  (t=%lld us)",
+                     oxygen_reading.oxygen,
+                     (long long)oxygen_reading.timestamp_us);
+        }
+        if (oxygen_reading.hr_valid)
+        {
+            ESP_LOGI(TAG, "BPM  = %.1f  (t=%lld us)",
+                     oxygen_reading.heart_rate,
                      (long long)oxygen_reading.timestamp_us);
         }
 #ifdef MAX30102_DEBUG
