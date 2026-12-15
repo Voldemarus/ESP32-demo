@@ -33,7 +33,7 @@ static void err_blink_task(void *arg)
     {
         if (xTaskNotifyWait(0, 0xFFFFFFFF, &count, portMAX_DELAY) == pdTRUE)
         {
-            ESP_LOGI("led_ind", "err_blink_task: count=%lu", (unsigned long)count);
+            // ESP_LOGI("led_ind", "err_blink_task: count=%lu", (unsigned long)count);
             s_error_active = true;
             for (uint32_t i = 0; i < count; i++)
             {
@@ -122,8 +122,8 @@ void led_indicator_set_wifi_connected(bool connected)
 
 void led_indicator_report_error(int blink_count)
 {
-    ESP_LOGI("led_ind", "report_error(%d), s_err_task=%p",
-             blink_count, (void *)s_err_task);
+    // ESP_LOGI("led_ind", "report_error(%d), s_err_task=%p",
+    //          blink_count, (void *)s_err_task);
     if (s_err_task && blink_count > 0)
     {
         xTaskNotify(s_err_task, (uint32_t)blink_count, eSetValueWithOverwrite);

@@ -14,6 +14,8 @@
 #include <string.h>
 #include <stdbool.h>
 
+#define PPG_DEBUG 1
+
 /* FreeRTOS — строго первым */
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -47,7 +49,7 @@ static const char *TAG = "Dushnila";
 #endif
 
 /* Период опроса сенсоров, мс */
-#define SENSOR_POLL_PERIOD_MS 1000
+#define SENSOR_POLL_PERIOD_MS 20
 
 /* Конфигурация подключенного оборудования */
 static uint8_t HW_BME_280 = 0;
@@ -84,18 +86,18 @@ static void setup_i2c(void)
         .glitch_ignore_cnt = 7,
         .flags.enable_internal_pullup = true,
     };
-    i2c_master_bus_config_t pulse_bus_cfg = {
-        .i2c_port = I2C_NUM_1,
-        .sda_io_num = 25,
-        .scl_io_num = 26,
-        .clk_source = I2C_CLK_SRC_DEFAULT,
-        .glitch_ignore_cnt = 7,
-        .flags.enable_internal_pullup = true,
-    };
+    // i2c_master_bus_config_t pulse_bus_cfg = {
+    //     .i2c_port = I2C_NUM_1,
+    //     .sda_io_num = 25,
+    //     .scl_io_num = 26,
+    //     .clk_source = I2C_CLK_SRC_DEFAULT,
+    //     .glitch_ignore_cnt = 7,
+    //     .flags.enable_internal_pullup = true,
+    // };
 
-    i2c_master_bus_handle_t pulse_bus;
-    ESP_ERROR_CHECK(i2c_new_master_bus(&pulse_bus_cfg, &pulse_bus));
-    scan_i2c_bus("pulsoximeter bus", pulse_bus);
+    // i2c_master_bus_handle_t pulse_bus;
+    // ESP_ERROR_CHECK(i2c_new_master_bus(&pulse_bus_cfg, &pulse_bus));
+    // scan_i2c_bus("pulsoximeter bus", pulse_bus);
 
     i2c_master_bus_handle_t bus;
     ESP_ERROR_CHECK(i2c_new_master_bus(&bus_cfg, &bus));
@@ -112,7 +114,7 @@ static void setup_i2c(void)
         bme280_get_reading(&r); /* контрольный запрос */
     }
 
-    if (pulsoximeter_init(pulse_bus) != ESP_OK)
+    if (pulsoximeter_init(bus) != ESP_OK)
     {
         ESP_LOGE(TAG, "Пульсоксиметр не найден");
     }
@@ -164,26 +166,35 @@ void app_main(void)
 
     while (1)
     {
+        // #if PPG_DEBUG
+        //         uint32_t ir_raw = 0;
+        //         if (pulsoximeter_get_raw_ir(&ir_raw) == ESP_OK)
+        //         {
+        //             printf("PPG,%lu\n", (unsigned long)ir_raw);
+        //         }
+        // #endif
         pulsoximeter_get_reading(&oxygen_reading);
-        if (oxygen_reading.valid)
+        if (oxygen_reading.valid && oxygen_reading.error == ESP_OK)
         {
-            ESP_LOGI("APP", "SpO2 = %.1f %%  (t=%lld us)",
-                     oxygen_reading.oxygen,
+            ESP_LOGI(TAG, "SpO2 = %.1f %%, BPM = %.1f  (t=%lld us)",
+                     oxygen_reading.oxygen, oxygen_reading.heart_rate,
                      (long long)oxygen_reading.timestamp_us);
         }
+#ifdef MAX30102_DEBUG
         else if (oxygen_reading.error == ESP_ERR_PULSOX_FIFO_EMPTY)
         {
             /* штатно: данных ещё нет */
         }
         else if (oxygen_reading.error == ESP_ERR_PULSOX_SIGNAL_INVALID)
         {
-            ESP_LOGW("APP", "No finger / weak signal");
+            ESP_LOGW("", "No finger / weak signal");
         }
         else
         {
-            ESP_LOGE("APP", "Read error: %s",
+            ESP_LOGE(TAG, "Read error: %s",
                      esp_err_to_name(oxygen_reading.error));
         }
+#endif
 
         if (HW_BME_280)
         {

@@ -1,9 +1,8 @@
 /**
- * PulsOximeter.с -  Компонент для работы с пуольсоксиметром
- *                  GY-MAX30102
- *
+ * PulsOximeter.c - Компонент для работы с пульсоксиметром GY-MAX30102
  * (С) 2026, Geomatix Laboratory s.r.o, MIT License
  *
+ * Исправленная версия: детекция пальца, сброс «залипшего» BPM, debug PPG.
  */
 
 #include "PulsOximeter.h"
@@ -28,33 +27,95 @@
 #define REG_PART_ID 0xFF
 #define MAX30102_PART_ID 0x15
 
-// ---- Параметры алгоритма расчета насыщаемости кислородом ----
-#define SAMPLE_RATE_HZ 100
-#define SAMPLE_PERIOD_US (1000000LL / SAMPLE_RATE_HZ) // 10000 us
-#define PULSE_WIN 256                                 // ~2.5 сек при 100 Гц (для DC и пиков)
-#define SPO2_WIN 100                                  // 1 сек при 100 Гц (для AC/DC)
-#define MIN_AC_AMPLITUDE 50                           // порог «палец приложен» (18-бит АЦП)
-#define PEAK_MIN_INTERVAL_US 300000LL                 // 200 BPM
-#define PEAK_MAX_INTERVAL_US 2000000LL                // 30 BPM
+// ---- Параметры алгоритма ----
+#define SAMPLE_RATE_HZ 25
+#define SAMPLE_PERIOD_US (1000000LL / SAMPLE_RATE_HZ)
+#define PULSE_WIN 256
+#define SPO2_WIN 100
+#define MIN_AC_AMPLITUDE 50
+#define MIN_AC_AMPLITUDE_FRAC 0.25f
+#define PEAK_MIN_INTERVAL_US 300000LL
+#define PEAK_MAX_INTERVAL_US 2000000LL
 #define MAX_PEAKS 8
+#define SPO2_MEDIAN_N 3
+#define SETTLE_SAMPLES 90
+
+// ---- Детектирование пальца и таймаут BPM ----
+#define FINGER_MIN_IR_DC 50000
+#define BPM_TIMEOUT_US (5 * 1000 * 1000)
+
+// ---- Отладочный вывод PPG (выключить в production!) ----
+#define MAX30102_DEBUG 1
 
 typedef struct
 {
     uint32_t red;
     uint32_t ir;
     int64_t ts;
+    float ir_filt; // отфильтрованный IR для detect_peak
 } pulse_sample_t;
 
 static const char *TAG = "GY-MAX30102";
 static i2c_master_dev_handle_t s_dev = NULL;
 
 static pulse_sample_t s_samples[PULSE_WIN];
-static int s_idx = 0;   // следующая позиция записи
-static int s_count = 0; // реальное число образцов (<= PULSE_WIN)
+static int s_idx = 0;
+static int s_count = 0;
 
-static int64_t s_peak_ts[MAX_PEAKS]; // метки времени принятых пиков
+static int64_t s_peak_ts[MAX_PEAKS];
 static int s_peak_count = 0;
 static int64_t s_last_peak_ts = 0;
+
+/* Кэш последнего сырого отсчёта — используется get_raw_ir */
+static volatile uint32_t s_last_raw_red = 0;
+static volatile uint32_t s_last_raw_ir = 0;
+static volatile int64_t s_last_raw_ir_us = 0;
+
+/* флаги инициализации и состояние пальца */
+static bool s_pulsox_initialized = false;
+static bool s_finger_present = false;
+
+/* Счётчик «успокоения» после надевания пальца.
+ * Инкрементируется на каждом сэмпле, пока палец на датчике.
+ * detect_peak() вызывается только когда счётчик > SETTLE_SAMPLES —
+ * это позволяет переждать переходной процесс BPF. */
+static int s_settle_count = 0;
+
+/* ---------- IIR-биквад полосового фильтра ----------
+ * RBJ cookbook BandPass: центральная частота fc, добротность Q.
+ * Коэффициенты считаются один раз при init. */
+typedef struct
+{
+    float b0, b1, b2, a1, a2;
+    float x1, x2, y1, y2;
+} biquad_t;
+
+static void bpf_init(biquad_t *f, float fc, float Q, float fs)
+{
+    float w0 = 2.0f * 3.14159265f * fc / fs;
+    float alpha = sinf(w0) / (2.0f * Q);
+    float a0 = 1.0f + alpha;
+
+    f->b0 = alpha / a0;
+    f->b1 = 0.0f;
+    f->b2 = -alpha / a0;
+    f->a1 = -2.0f * cosf(w0) / a0;
+    f->a2 = (1.0f - alpha) / a0;
+
+    f->x1 = f->x2 = f->y1 = f->y2 = 0.0f;
+}
+
+static float biquad_step(biquad_t *f, float x)
+{
+    float y = f->b0 * x + f->b1 * f->x1 + f->b2 * f->x2 - f->a1 * f->y1 - f->a2 * f->y2;
+    f->x2 = f->x1;
+    f->x1 = x;
+    f->y2 = f->y1;
+    f->y1 = y;
+    return y;
+}
+
+static biquad_t s_bp_ir;
 
 // ---------- Низкоуровневый I2C ----------
 
@@ -77,12 +138,25 @@ static esp_err_t max30102_read_fifo_sample(uint32_t *red, uint32_t *ir)
     if (err != ESP_OK)
         return err;
 
-    *red = ((uint32_t)(buf[0] & 0x03) << 16) | ((uint32_t)buf[1] << 8) | buf[2];
-    *ir = ((uint32_t)(buf[3] & 0x03) << 16) | ((uint32_t)buf[4] << 8) | buf[5];
+    uint32_t r = ((uint32_t)(buf[0] & 0x03) << 16) | ((uint32_t)buf[1] << 8) | buf[2];
+    uint32_t i = ((uint32_t)(buf[3] & 0x03) << 16) | ((uint32_t)buf[4] << 8) | buf[5];
+
+    s_last_raw_red = r;
+    s_last_raw_ir = i;
+    s_last_raw_ir_us = esp_timer_get_time();
+
+#ifdef MAX30102_DEBUG
+    printf("PPG,%lu,%lu\n", (unsigned long)r, (unsigned long)i);
+#endif
+
+    if (red)
+        *red = r;
+    if (ir)
+        *ir = i;
     return ESP_OK;
 }
 
-// ---------- Сброс состояния алгоритма ----------
+// ---------- Сброс состояния ----------
 
 static void reset_state(void)
 {
@@ -90,6 +164,7 @@ static void reset_state(void)
     s_count = 0;
     s_peak_count = 0;
     s_last_peak_ts = 0;
+    s_settle_count = 0;
     memset(s_samples, 0, sizeof(s_samples));
     memset(s_peak_ts, 0, sizeof(s_peak_ts));
 }
@@ -98,17 +173,18 @@ static void reset_state(void)
 
 esp_err_t pulsoximeter_init(i2c_master_bus_handle_t bus_handle)
 {
+#ifdef MAX30102_DEBUG
     ESP_LOGI(TAG, ">>> pulsoximeter_init started!");
+#endif
     if (bus_handle == NULL)
         return ESP_ERR_INVALID_ARG;
 
-    // 1) Добавить устройство на шину
     if (s_dev == NULL)
     {
         i2c_device_config_t cfg = {
             .dev_addr_length = I2C_ADDR_BIT_LEN_7,
             .device_address = MAX30102_ADDR,
-            .scl_speed_hz = 100000, // стандартная скорость - 100 KHz
+            .scl_speed_hz = 100000,
         };
         esp_err_t err = i2c_master_bus_add_device(bus_handle, &cfg, &s_dev);
         if (err != ESP_OK)
@@ -117,9 +193,10 @@ esp_err_t pulsoximeter_init(i2c_master_bus_handle_t bus_handle)
             return err;
         }
     }
+#ifdef MAX30102_DEBUG
     ESP_LOGI(TAG, ">>> pulsoximeter_init found on bus!");
+#endif
 
-    // 2) Проверка PART_ID
     uint8_t part_id = 0;
     if (max30102_read_reg(REG_PART_ID, &part_id) != ESP_OK)
     {
@@ -131,9 +208,10 @@ esp_err_t pulsoximeter_init(i2c_master_bus_handle_t bus_handle)
         ESP_LOGE(TAG, "wrong PART_ID 0x%02X", part_id);
         return ESP_ERR_PULSOX_NOT_FOUND;
     }
+#ifdef MAX30102_DEBUG
     ESP_LOGI(TAG, ">>> pulsoximeter_PartID found and checked!");
+#endif
 
-    // 3) Software reset и ожидание готовности
     if (max30102_write_reg(REG_MODE_CONFIG, 0x40) != ESP_OK)
         return ESP_ERR_PULSOX_NOT_FOUND;
     for (int i = 0; i < 50; i++)
@@ -143,48 +221,78 @@ esp_err_t pulsoximeter_init(i2c_master_bus_handle_t bus_handle)
             break;
         vTaskDelay(pdMS_TO_TICKS(2));
     }
+#ifdef MAX30102_DEBUG
     ESP_LOGI(TAG, ">>> pulsoximeterreset passed!");
+#endif
 
-    // 4) FIFO: 4-sample averaging, rollover enabled
     if (max30102_write_reg(REG_FIFO_CONFIG, 0x50) != ESP_OK)
         return ESP_ERR_PULSOX_NOT_FOUND;
+#ifdef MAX30102_DEBUG
+    ESP_LOGI(TAG, ">>> pulsoximeterrollover enabled!");
+#endif
 
-    ESP_LOGI(TAG, ">>> pulsoximeterrollover enambled!");
-
-    // 5) SpO2 config: ADC 4096nA, 100 Hz, 411 us (18 bit)
     if (max30102_write_reg(REG_SPO2_CONFIG, (1 << 5) | (1 << 2) | 0x03) != ESP_OK)
         return ESP_ERR_PULSOX_NOT_FOUND;
-
+#ifdef MAX30102_DEBUG
     ESP_LOGI(TAG, ">>> pulsoximeterADC configured!");
+#endif
 
-    // 6) LED current ~7 mA
     if (max30102_write_reg(REG_LED1_PA, 0x24) != ESP_OK)
         return ESP_ERR_PULSOX_NOT_FOUND;
     if (max30102_write_reg(REG_LED2_PA, 0x24) != ESP_OK)
         return ESP_ERR_PULSOX_NOT_FOUND;
-
+#ifdef MAX30102_DEBUG
     ESP_LOGI(TAG, ">>> pulsoximeter LED current set!");
+#endif
 
-    // 7) SpO2 mode (RED + IR) и очистка FIFO
     if (max30102_write_reg(REG_MODE_CONFIG, 0x03) != ESP_OK)
         return ESP_ERR_PULSOX_NOT_FOUND;
     max30102_write_reg(REG_FIFO_WR_PTR, 0x00);
     max30102_write_reg(REG_OVF_COUNTER, 0x00);
     max30102_write_reg(REG_FIFO_RD_PTR, 0x00);
 
+#ifdef MAX30102_DEBUG
     ESP_LOGI(TAG, ">>> pulsoximeter configuration set!");
+#endif
 
     reset_state();
+    s_finger_present = false;
+    s_pulsox_initialized = true;
+
+    bpf_init(&s_bp_ir, 1.5f, 1.0f, (float)SAMPLE_RATE_HZ);
+
     ESP_LOGI(TAG, "MAX30102 initialized (PART_ID=0x%02X)", part_id);
     return ESP_OK;
 }
 
-// ---------- Детектор пиков (пульс) ----------
+// ---------- Debug API: сырой отсчёт ----------
 
-static uint32_t get_ir_at(int back) // back=0 → самый свежий
+esp_err_t pulsoximeter_get_raw_ir(uint32_t *ir_raw)
+{
+    if (ir_raw == NULL)
+        return ESP_ERR_INVALID_ARG;
+    if (!s_pulsox_initialized)
+        return ESP_ERR_INVALID_STATE;
+
+    uint32_t v = s_last_raw_ir;
+    int64_t t = s_last_raw_ir_us;
+
+    if (t == 0)
+        return ESP_ERR_NOT_FINISHED;
+
+    if ((esp_timer_get_time() - t) > 200000)
+        return ESP_ERR_INVALID_STATE;
+
+    *ir_raw = v;
+    return ESP_OK;
+}
+
+// ---------- Доступ к буферу ----------
+
+static float get_ir_filt_at(int back)
 {
     int idx = (s_idx - 1 - back + 2 * PULSE_WIN) % PULSE_WIN;
-    return s_samples[idx].ir;
+    return s_samples[idx].ir_filt;
 }
 
 static int64_t get_ts_at(int back)
@@ -193,36 +301,47 @@ static int64_t get_ts_at(int back)
     return s_samples[idx].ts;
 }
 
+// ---------- Детектор пиков ----------
+
 static void detect_peak(void)
 {
-    if (s_count < 3)
+    if (s_count < 10)
         return;
 
-    uint32_t cur = get_ir_at(1); // предпоследний
-    uint32_t prev = get_ir_at(2);
-    uint32_t next = get_ir_at(0); // только что пришедший
+    float cur = get_ir_filt_at(1);
+    float prev = get_ir_filt_at(2);
+    float next = get_ir_filt_at(0);
     int64_t ts = get_ts_at(1);
 
-    // 1) Локальный максимум
+    /* 1) Локальный максимум */
     if (!(cur > prev && cur > next))
         return;
 
-    // 2) Пик должен быть выше DC + порог
-    uint64_t sum = 0;
-    for (int i = 0; i < s_count; i++)
-        sum += s_samples[i].ir;
-    float dc = (float)sum / s_count;
-    if (cur < dc + MIN_AC_AMPLITUDE)
+    /* 2) Порог по последним 50 сэмплам (не по всему буферу) */
+    float mn = 0, mx = 0;
+    int win = (s_count < 50) ? s_count : 50;
+    for (int k = 0; k < win; k++)
+    {
+        float v = get_ir_filt_at(k);
+        if (v < mn)
+            mn = v;
+        if (v > mx)
+            mx = v;
+    }
+    float ac_amp = mx - mn;
+    if (ac_amp < 100.0f)
+        return;
+    if (cur < 0.25f * ac_amp)
         return;
 
-    // 3) Отсечка слишком частых/пропущенных пиков
+    /* 3) Отсечка слишком частых/пропущенных пиков */
     if (s_last_peak_ts > 0)
     {
         int64_t dt = ts - s_last_peak_ts;
         if (dt < PEAK_MIN_INTERVAL_US)
-            return; // дребезг
+            return;
         if (dt > PEAK_MAX_INTERVAL_US)
-            s_peak_count = 0; // потеряли серию
+            s_peak_count = 0;
     }
 
     s_last_peak_ts = ts;
@@ -238,7 +357,7 @@ static void detect_peak(void)
     }
 }
 
-// ---------- Расчёт BPM ----------
+// ---------- BPM ----------
 
 static bool calc_heart_rate(float *bpm_out)
 {
@@ -264,7 +383,7 @@ static bool calc_heart_rate(float *bpm_out)
     return true;
 }
 
-// ---------- Расчёт SpO2 ----------
+// ---------- SpO2 ----------
 
 static bool calc_spo2(float *spo2_out)
 {
@@ -298,14 +417,36 @@ static bool calc_spo2(float *spo2_out)
     if (ac_r < MIN_AC_AMPLITUDE || ac_i < MIN_AC_AMPLITUDE)
         return false;
 
-    // Ratio-of-ratios
     float R = (ac_r / dc_r) / (ac_i / dc_i);
     float s = -45.060f * R * R + 30.354f * R + 94.845f;
+    if (R < 0.4f || R > 1.1f)
+        return false;
     if (s > 100.0f)
         s = 100.0f;
     if (s < 70.0f)
-        s = 70.0f;
-    *spo2_out = s;
+        return false;
+
+    static float s_hist[SPO2_MEDIAN_N];
+    static int s_hist_idx = 0;
+    static int s_hist_count = 0;
+
+    s_hist[s_hist_idx] = s;
+    s_hist_idx = (s_hist_idx + 1) % SPO2_MEDIAN_N;
+    if (s_hist_count < SPO2_MEDIAN_N)
+        s_hist_count++;
+
+    float tmp[SPO2_MEDIAN_N];
+    memcpy(tmp, s_hist, sizeof(tmp));
+    for (int i = 0; i < s_hist_count; i++)
+        for (int j = i + 1; j < s_hist_count; j++)
+            if (tmp[j] < tmp[i])
+            {
+                float t = tmp[i];
+                tmp[i] = tmp[j];
+                tmp[j] = t;
+            }
+
+    *spo2_out = tmp[s_hist_count / 2];
     return true;
 }
 
@@ -321,6 +462,7 @@ void pulsoximeter_get_reading(pulseoximeter_reading_t *reading)
     reading->oxygen = 0.0f;
     reading->heart_rate = 0.0f;
     reading->timestamp_us = 0;
+    reading->error = ESP_OK;
 
     if (s_dev == NULL)
     {
@@ -328,7 +470,6 @@ void pulsoximeter_get_reading(pulseoximeter_reading_t *reading)
         return;
     }
 
-    // 1) Сколько образцов готово в FIFO
     uint8_t wr = 0, rd = 0;
     esp_err_t err = max30102_read_reg(REG_FIFO_WR_PTR, &wr);
     if (err != ESP_OK)
@@ -350,8 +491,8 @@ void pulsoximeter_get_reading(pulseoximeter_reading_t *reading)
         return;
     }
 
-    // 2) Читаем все доступные образцы, ставим каждому метку времени
     int64_t now = esp_timer_get_time();
+
     for (int i = 0; i < available; i++)
     {
         uint32_t red = 0, ir = 0;
@@ -362,25 +503,58 @@ void pulsoximeter_get_reading(pulseoximeter_reading_t *reading)
             return;
         }
 
-        // Старшему образцу соответствует (available-1-i) шагов назад
         int64_t sample_ts = now - (int64_t)(available - 1 - i) * SAMPLE_PERIOD_US;
+
+        bool sample_finger = (ir >= FINGER_MIN_IR_DC);
+        if (sample_finger != s_finger_present)
+        {
+            ESP_LOGI(TAG, "Finger %s (IR=%lu)",
+                     sample_finger ? "detected" : "removed",
+                     (unsigned long)ir);
+            s_finger_present = sample_finger;
+            reset_state();
+            s_bp_ir.x1 = s_bp_ir.x2 = s_bp_ir.y1 = s_bp_ir.y2 = 0.0f;
+            s_settle_count = 0;
+        }
 
         s_samples[s_idx].red = red;
         s_samples[s_idx].ir = ir;
+        s_samples[s_idx].ir_filt = biquad_step(&s_bp_ir, (float)ir);
         s_samples[s_idx].ts = sample_ts;
-
         s_idx = (s_idx + 1) % PULSE_WIN;
         if (s_count < PULSE_WIN)
             s_count++;
 
-        detect_peak();
-    }
+#ifdef MAX30102_DEBUG
+        printf("PPG_F,%ld\n",
+               (long)(s_samples[(s_idx - 1 + PULSE_WIN) % PULSE_WIN].ir_filt * 100));
+#endif
 
+        if (sample_finger)
+        {
+            s_settle_count++;
+            if (s_settle_count > SETTLE_SAMPLES)
+                detect_peak();
+        }
+    }
     reading->timestamp_us = now;
 
-    // 3) Расчёт метрик
+    if (!s_finger_present)
+    {
+        reading->error = ESP_ERR_PULSOX_SIGNAL_INVALID;
+        return;
+    }
+
+    if (s_last_peak_ts > 0 &&
+        (esp_timer_get_time() - s_last_peak_ts) > BPM_TIMEOUT_US)
+    {
+        s_peak_count = 0;
+        s_last_peak_ts = 0;
+    }
+
     float spo2 = 0, bpm = 0;
-    if (calc_spo2(&spo2))
+
+    if (s_settle_count > SETTLE_SAMPLES && calc_spo2(&spo2))
     {
         reading->valid = true;
         reading->oxygen = spo2;
@@ -392,11 +566,7 @@ void pulsoximeter_get_reading(pulseoximeter_reading_t *reading)
     }
 
     if (reading->valid || reading->hr_valid)
-    {
         reading->error = ESP_OK;
-    }
     else
-    {
         reading->error = ESP_ERR_PULSOX_SIGNAL_INVALID;
-    }
 }
