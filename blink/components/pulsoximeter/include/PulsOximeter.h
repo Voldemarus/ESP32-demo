@@ -45,3 +45,6 @@ void pulsoximeter_get_reading(pulseoximeter_reading_t *reading);
  * Запускает отдельную задачу с частотой дискретизации датчика. */
 esp_err_t pulsoximeter_start_ppg_debug(uint32_t sample_rate_hz);
 esp_err_t pulsoximeter_stop_ppg_debug(void);
+
+// включение/выключение датчика
+esp_err_t pulsoximeter_onoff(bool on);

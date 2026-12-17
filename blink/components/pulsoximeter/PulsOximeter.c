@@ -28,17 +28,17 @@
 #define MAX30102_PART_ID 0x15
 
 // ---- Параметры алгоритма ----
-#define SAMPLE_RATE_HZ 33
+#define SAMPLE_RATE_HZ 25 // SETTLE_SAMPLES :: 33 Hz -> 150, 25 Hz -> 115
 #define SAMPLE_PERIOD_US (1000000LL / SAMPLE_RATE_HZ)
 #define PULSE_WIN 256
 #define SPO2_WIN 200
 #define MIN_AC_AMPLITUDE 50
-#define MIN_AC_AMPLITUDE_FRAC 0.25f
+#define MIN_AC_AMPLITUDE_FRAC 0.15f
 #define PEAK_MIN_INTERVAL_US 500000LL
 #define PEAK_MAX_INTERVAL_US 2000000LL
 #define MAX_PEAKS 8
 #define SPO2_MEDIAN_N 3
-#define SETTLE_SAMPLES 150 /* ~4.5 с при 33 Гц: переждать полный «звон» BPF           \
+#define SETTLE_SAMPLES 115 /* ~4.5 с при 25 Гц: переждать полный «звон» BPF           \
                             * после ступеньки IR 680 → 122 000. С 90 (2.7 с)                   \
                             * пики 12–30k ещё на спаде транзиента — детектор \
                             * ловит шумовые вершины как пульс. */
@@ -72,6 +72,11 @@ static int s_count = 0;
 static int64_t s_peak_ts[MAX_PEAKS];
 static int s_peak_count = 0;
 static int64_t s_last_peak_ts = 0;
+
+/* Переменные для статичтической обработки SPO2 */
+static float s_hist[SPO2_MEDIAN_N];
+static int s_hist_idx = 0;
+static int s_hist_count = 0;
 
 /* Кэш последнего сырого отсчёта — используется get_raw_ir */
 static volatile uint32_t s_last_raw_red = 0;
@@ -174,15 +179,34 @@ static void reset_state(void)
     s_settle_count = 0;
     memset(s_samples, 0, sizeof(s_samples));
     memset(s_peak_ts, 0, sizeof(s_peak_ts));
+    // очистка регистров SPO2
+    s_hist_idx = 0;
+    s_hist_count = 0;
+    // очищать кольцевой массив не нужно, поскольку
+    // все определяется индексом и счетчиком
+}
+
+// ----------- Перевод в спящее состояние и побудка ----------
+
+esp_err_t pulsoximeter_onoff(bool on)
+{
+    uint8_t config;
+    esp_err_t error = max30102_read_reg(REG_MODE_CONFIG, &config);
+    if (error != ESP_OK)
+    {
+        return error;
+    }
+    // при установке старщего бита датчик переходит в спящий режим, при
+    // сбросе - возвращается в активное состояние
+    config = (on ? (config & 0x7F) : (config | 0x80));
+    error = max30102_write_reg(REG_MODE_CONFIG, config);
+    return error;
 }
 
 // ---------- Инициализация ----------
 
 esp_err_t pulsoximeter_init(i2c_master_bus_handle_t bus_handle)
 {
-#ifdef MAX30102_DEBUG
-    ESP_LOGI(TAG, ">>> pulsoximeter_init started!");
-#endif
     if (bus_handle == NULL)
         return ESP_ERR_INVALID_ARG;
 
@@ -200,9 +224,6 @@ esp_err_t pulsoximeter_init(i2c_master_bus_handle_t bus_handle)
             return err;
         }
     }
-#ifdef MAX30102_DEBUG
-    ESP_LOGI(TAG, ">>> pulsoximeter_init found on bus!");
-#endif
 
     uint8_t part_id = 0;
     if (max30102_read_reg(REG_PART_ID, &part_id) != ESP_OK)
@@ -215,10 +236,6 @@ esp_err_t pulsoximeter_init(i2c_master_bus_handle_t bus_handle)
         ESP_LOGE(TAG, "wrong PART_ID 0x%02X", part_id);
         return ESP_ERR_PULSOX_NOT_FOUND;
     }
-#ifdef MAX30102_DEBUG
-    ESP_LOGI(TAG, ">>> pulsoximeter_PartID found and checked!");
-#endif
-
     if (max30102_write_reg(REG_MODE_CONFIG, 0x40) != ESP_OK)
         return ESP_ERR_PULSOX_NOT_FOUND;
     for (int i = 0; i < 50; i++)
@@ -228,39 +245,23 @@ esp_err_t pulsoximeter_init(i2c_master_bus_handle_t bus_handle)
             break;
         vTaskDelay(pdMS_TO_TICKS(2));
     }
-#ifdef MAX30102_DEBUG
-    ESP_LOGI(TAG, ">>> pulsoximeterreset passed!");
-#endif
 
     if (max30102_write_reg(REG_FIFO_CONFIG, 0x50) != ESP_OK)
         return ESP_ERR_PULSOX_NOT_FOUND;
-#ifdef MAX30102_DEBUG
-    ESP_LOGI(TAG, ">>> pulsoximeterrollover enabled!");
-#endif
 
     if (max30102_write_reg(REG_SPO2_CONFIG, (1 << 5) | (1 << 2) | 0x03) != ESP_OK)
         return ESP_ERR_PULSOX_NOT_FOUND;
-#ifdef MAX30102_DEBUG
-    ESP_LOGI(TAG, ">>> pulsoximeterADC configured!");
-#endif
 
     if (max30102_write_reg(REG_LED1_PA, 0x24) != ESP_OK)
         return ESP_ERR_PULSOX_NOT_FOUND;
     if (max30102_write_reg(REG_LED2_PA, 0x24) != ESP_OK)
         return ESP_ERR_PULSOX_NOT_FOUND;
-#ifdef MAX30102_DEBUG
-    ESP_LOGI(TAG, ">>> pulsoximeter LED current set!");
-#endif
 
     if (max30102_write_reg(REG_MODE_CONFIG, 0x03) != ESP_OK)
         return ESP_ERR_PULSOX_NOT_FOUND;
     max30102_write_reg(REG_FIFO_WR_PTR, 0x00);
     max30102_write_reg(REG_OVF_COUNTER, 0x00);
     max30102_write_reg(REG_FIFO_RD_PTR, 0x00);
-
-#ifdef MAX30102_DEBUG
-    ESP_LOGI(TAG, ">>> pulsoximeter configuration set!");
-#endif
 
     reset_state();
     s_finger_present = false;
@@ -338,7 +339,7 @@ static void detect_peak(void)
     float ac_amp = mx - mn;
     if (ac_amp < 100.0f)
         return;
-    if (cur < 0.15f * ac_amp)
+    if (cur < MIN_AC_AMPLITUDE_FRAC * ac_amp)
         return;
 
     /* 3) Отсечка слишком частых/пропущенных пиков */
@@ -433,10 +434,6 @@ static bool calc_spo2(float *spo2_out)
     if (s < 70.0f)
         return false;
 
-    static float s_hist[SPO2_MEDIAN_N];
-    static int s_hist_idx = 0;
-    static int s_hist_count = 0;
-
     s_hist[s_hist_idx] = s;
     s_hist_idx = (s_hist_idx + 1) % SPO2_MEDIAN_N;
     if (s_hist_count < SPO2_MEDIAN_N)
@@ -477,8 +474,18 @@ void pulsoximeter_get_reading(pulseoximeter_reading_t *reading)
         return;
     }
 
-    uint8_t wr = 0, rd = 0;
+    /* FIX: при ROLLOVER_EN=1 (FIFO_CONFIG=0x50) возможна ситуация
+     * wr == rd, но буфер полон (32 сэмпла). Регистр OVF_COUNTER
+     * различает «пусто» и «переполнено» — при ovf>0 указатели
+     * сравнялись именно из-за перезаписи. */
+    uint8_t wr = 0, rd = 0, ovf = 0;
     esp_err_t err = max30102_read_reg(REG_FIFO_WR_PTR, &wr);
+    if (err != ESP_OK)
+    {
+        reading->error = err;
+        return;
+    }
+    err = max30102_read_reg(REG_OVF_COUNTER, &ovf);
     if (err != ESP_OK)
     {
         reading->error = err;
@@ -488,6 +495,31 @@ void pulsoximeter_get_reading(pulseoximeter_reading_t *reading)
     if (err != ESP_OK)
     {
         reading->error = err;
+        return;
+    }
+
+    /* overflow → часть сэмплов потеряна, метки времени недостоверны,
+     * состояние BPF устарело. Делаем soft-reset FIFO и фильтра.
+     * ВАЖНО: s_finger_present НЕ трогаем — палец мог остаться на датчике,
+     * иначе следующий сэмпл залогирует ложное «Finger detected». */
+    if (ovf > 0)
+    {
+        /* FIX: сбрасываем указатели FIFO, пока устройство в standby (MODE=010).
+         * В активном SpO2 (MODE=011) запись в WR_PTR может игнорироваться или
+         * применяться частично → WR_PTR остаётся на старом значении, новые
+         * сэмплы сразу переполняют FIFO, и overflow повторяется каждый вызов. */
+        max30102_write_reg(REG_MODE_CONFIG, 0x02); /* Standby */
+        vTaskDelay(pdMS_TO_TICKS(2));              /* дать датчику "успокоиться" */
+
+        max30102_write_reg(REG_FIFO_WR_PTR, 0x00);
+        max30102_write_reg(REG_OVF_COUNTER, 0x00);
+        max30102_write_reg(REG_FIFO_RD_PTR, 0x00);
+
+        max30102_write_reg(REG_MODE_CONFIG, 0x03); /* назад в SpO2 */
+
+        reset_state();
+        s_bp_ir.x1 = s_bp_ir.x2 = s_bp_ir.y1 = s_bp_ir.y2 = 0.0f;
+        reading->error = ESP_ERR_PULSOX_FIFO_EMPTY;
         return;
     }
 

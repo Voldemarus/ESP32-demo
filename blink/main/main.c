@@ -49,7 +49,7 @@ static const char *TAG = "Dushnila";
 #endif
 
 /* Период опроса сенсоров, мс */
-#define SENSOR_POLL_PERIOD_MS 20
+#define SENSOR_POLL_PERIOD_MS 200
 
 /* Конфигурация подключенного оборудования */
 static uint8_t HW_BME_280 = 0;
