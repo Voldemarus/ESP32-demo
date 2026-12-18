@@ -15,6 +15,7 @@
 #include <stdbool.h>
 
 #define PPG_DEBUG 1
+#define MAX30102_DEBUG_INT 1 // отладка прерываний пульсоксиметра
 
 /* FreeRTOS — строго первым */
 #include "freertos/FreeRTOS.h"
@@ -121,6 +122,10 @@ static void setup_i2c(void)
     else
     {
         HW_MAX30102 = 1;
+        if (pulsoximeter_sleep() != ESP_OK)
+        {
+            ESP_LOGW(TAG, "Cannot put GY-MAX30102 into sleep mode");
+        }
     }
 }
 
@@ -173,35 +178,67 @@ void app_main(void)
         //             printf("PPG,%lu\n", (unsigned long)ir_raw);
         //         }
         // #endif
-        pulsoximeter_get_reading(&oxygen_reading);
-        /* FIX: логируем SpO2 и BPM независимо. Раньше стояло `valid && ...`,
-         * и если SpO2 ещё не готов (транзиент BPF в окне SPO2_WIN),
-         * BPM (hr_valid) тоже не печатался, хотя был посчитан. */
-        if (oxygen_reading.valid)
-        {
-            ESP_LOGI(TAG, "SpO2 = %.1f %%  (t=%lld us)",
-                     oxygen_reading.oxygen,
-                     (long long)oxygen_reading.timestamp_us);
-        }
-        if (oxygen_reading.hr_valid)
-        {
-            ESP_LOGI(TAG, "BPM  = %.1f  (t=%lld us)",
-                     oxygen_reading.heart_rate,
-                     (long long)oxygen_reading.timestamp_us);
-        }
-#ifdef MAX30102_DEBUG
-        else if (oxygen_reading.error == ESP_ERR_PULSOX_FIFO_EMPTY)
-        {
-            /* штатно: данных ещё нет */
-        }
-        else if (oxygen_reading.error == ESP_ERR_PULSOX_SIGNAL_INVALID)
-        {
-            ESP_LOGW("", "No finger / weak signal");
-        }
+        // pulsoximeter_get_reading(&oxygen_reading);
+        // /* FIX: логируем SpO2 и BPM независимо. Раньше стояло `valid && ...`,
+        //  * и если SpO2 ещё не готов (транзиент BPF в окне SPO2_WIN),
+        //  * BPM (hr_valid) тоже не печатался, хотя был посчитан. */
+        // if (oxygen_reading.valid)
+        // {
+        //     ESP_LOGI(TAG, "SpO2 = %.1f %%  (t=%lld us)",
+        //              oxygen_reading.oxygen,
+        //              (long long)oxygen_reading.timestamp_us);
+        // }
+        // if (oxygen_reading.hr_valid)
+        // {
+        //     ESP_LOGI(TAG, "BPM  = %.1f  (t=%lld us)",
+        //              oxygen_reading.heart_rate,
+        //              (long long)oxygen_reading.timestamp_us);
+        // }
+#ifdef MAX30102_DEBUG_INT
+        // else if (oxygen_reading.error == ESP_ERR_PULSOX_FIFO_EMPTY)
+        // {
+        //     /* штатно: данных ещё нет */
+        // }
+        // else if (oxygen_reading.error == ESP_ERR_PULSOX_SIGNAL_INVALID)
+        // {
+        //     ESP_LOGW("", "No finger / weak signal");
+        // }
+        // else
+        // {
+        //     ESP_LOGE(TAG, "Read error: %s",
+        //              esp_err_to_name(oxygen_reading.error));
+        // }
+        ESP_LOGI(TAG, "=== STATE: sleeping=%d, finger=%d ===",
+                 pulsoximeter_is_sleeping(),
+                 pulsoximeter_finger_present());
+
+        if (pulsoximeter_sleep() != ESP_OK)
+            ESP_LOGE(TAG, "sleep() FAILED");
         else
+            ESP_LOGI(TAG, "-> entered SHUTDOWN");
+
+        vTaskDelay(pdMS_TO_TICKS(5000));
+
+        if (pulsoximeter_wake() != ESP_OK)
+            ESP_LOGE(TAG, "wake() FAILED");
+        else
+            ESP_LOGI(TAG, "-> OUT of shutdown (MODE=0x03)");
+
+        if (pulsoximeter_wait_for_finger(15000) != ESP_OK)
+            ESP_LOGW(TAG, "wait_for_finger TIMEOUT");
+        else
+            ESP_LOGI(TAG, "-> FINGER detected, measurement phase");
+
+        /* measurement phase 15 sec */
+        for (int i = 0; i < 75; i++)
         {
-            ESP_LOGE(TAG, "Read error: %s",
-                     esp_err_to_name(oxygen_reading.error));
+            pulseoximeter_reading_t r;
+            pulsoximeter_get_reading(&r);
+            if (r.valid)
+                ESP_LOGI(TAG, "SpO2 = %.1f %%", r.oxygen);
+            if (r.hr_valid)
+                ESP_LOGI(TAG, "BPM  = %.1f", r.heart_rate);
+            vTaskDelay(pdMS_TO_TICKS(200));
         }
 #endif
 
