@@ -48,3 +48,14 @@ esp_err_t pulsoximeter_stop_ppg_debug(void);
 
 // включение/выключение датчика
 esp_err_t pulsoximeter_onoff(bool on);
+
+/* --- Управление питанием (SHDN bit) --- */
+esp_err_t pulsoximeter_wake(void);    /* выход из shutdown, PROX_INT готов */
+esp_err_t pulsoximeter_sleep(void);   /* вход в shutdown (0.7 мкА) */
+bool      pulsoximeter_is_sleeping(void);
+
+/* --- Детекция пальца через INT (PROX_INT) --- */
+/* Блокирующее ожидание: 0 = ждать вечно, иначе таймаут в мс.
+ * Если палец УЖЕ на датчике — возвращается сразу. */
+esp_err_t pulsoximeter_wait_for_finger(uint32_t timeout_ms);
+bool      pulsoximeter_finger_present(void);
