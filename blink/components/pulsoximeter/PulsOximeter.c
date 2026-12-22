@@ -45,18 +45,44 @@
 // ---- Параметры алгоритма ----
 #define SAMPLE_RATE_HZ 25 /* 100 Гц / SMP_AVE(4) */
 #define SAMPLE_PERIOD_US (1000000LL / SAMPLE_RATE_HZ)
-#define PULSE_WIN 256
-#define SPO2_WIN 200
+#define SPO2_WIN 300  /* кольцевой буфер SPO2 */
+#define PULSE_WIN 512 /* кольцевой буфер пульса - должен быть больше SPO2_WIN */
 #define MIN_AC_AMPLITUDE 50
 #define MIN_AC_AMPLITUDE_FRAC 0.15f
 #define PEAK_MIN_INTERVAL_US 500000LL
 #define PEAK_MAX_INTERVAL_US 2000000LL
 #define MAX_PEAKS 8
-#define SPO2_MEDIAN_N 3
+#define SPO2_MEDIAN_N 5
 #define BPM_MEDIAN_N 9 /* медиана по 5 последним BPM — убирает выбросы */
 #define SETTLE_SAMPLES 115
 #define FINGER_MIN_IR_DC 30000
 #define BPM_TIMEOUT_US (5 * 1000 * 1000)
+
+#ifndef CONFIG_PULSOX_SPO2_DC_RATIO_MAX
+#define CONFIG_PULSOX_SPO2_DC_RATIO_MAX 0.95f /* отражательный: 0.6–0.95 */
+#endif
+#ifndef CONFIG_PULSOX_SPO2_MIN_PI
+#define CONFIG_PULSOX_SPO2_MIN_PI 0.004f /* 0.2 % — ниже нет пульсации */
+#endif
+#ifndef CONFIG_PULSOX_SPO2_MAX_DC_DRIFT
+#define CONFIG_PULSOX_SPO2_MAX_DC_DRIFT 0.05f /* 5 % — палец не должен дёргаться */
+#endif
+
+/* --- BPM stability gate (protects SpO2 from movement artifacts) --- */
+#ifndef CONFIG_PULSOX_BPM_JUMP_THRESHOLD
+#define CONFIG_PULSOX_BPM_JUMP_THRESHOLD 0.10f /* 10 % */
+#endif
+#ifndef CONFIG_PULSOX_BPM_STABLE_TIME_US
+#define CONFIG_PULSOX_BPM_STABLE_TIME_US 2000000LL /* 2 с */
+#endif
+
+static float s_last_bpm_val = 0.0f;
+static int64_t s_bpm_stable_since = 0;
+
+// порог срабатывания для аналитической оценки SPO2
+#ifndef CONFIG_PULSOX_SPO2_DC_RATIO_MAX
+#define CONFIG_PULSOX_SPO2_DC_RATIO_MAX 0.95f
+#endif
 
 /* Порог PROX_INT: топ-8 бит 18-битного IR ADC (IR >> 10).
  * 30000 / 1024 ≈ 29. Датчик сравнивает IR[17:10] с этим байтом. */
@@ -213,7 +239,8 @@ static esp_err_t max30102_read_fifo_sample(uint32_t *red, uint32_t *ir)
     s_last_raw_ir_us = esp_timer_get_time();
 
 #ifdef MAX30102_DEBUG
-    printf("PPG,%lu,%lu\n", (unsigned long)r, (unsigned long)i);
+    // if (i >= FINGER_MIN_IR_DC)
+    //     printf("PPG,%lu,%lu\n", (unsigned long)r, (unsigned long)i);
 #endif
     if (red)
         *red = r;
@@ -235,6 +262,10 @@ static void reset_state(void)
     s_hist_idx = s_hist_count = 0;
     s_bpm_idx = 0;
     s_bpm_count = 0;
+
+    /* сбросить BPM-stability (новая сессия — новый отсчёт) */
+    s_last_bpm_val = 0.0f;
+    s_bpm_stable_since = 0;
 }
 
 // ---------- Управление питанием ----------
@@ -437,9 +468,11 @@ esp_err_t pulsoximeter_init(i2c_master_bus_handle_t bus_handle)
         return ESP_ERR_PULSOX_NOT_FOUND;
     if (max30102_write_reg(REG_SPO2_CONFIG, (1 << 5) | (1 << 2) | 0x03) != ESP_OK)
         return ESP_ERR_PULSOX_NOT_FOUND;
-    if (max30102_write_reg(REG_LED1_PA, 0x24) != ESP_OK)
+    // уровень сигнала красного диода
+    if (max30102_write_reg(REG_LED1_PA, 0x30) != ESP_OK)
         return ESP_ERR_PULSOX_NOT_FOUND;
-    if (max30102_write_reg(REG_LED2_PA, 0x24) != ESP_OK)
+    // уровень сигнала инфракрасного диода
+    if (max30102_write_reg(REG_LED2_PA, 0x30) != ESP_OK)
         return ESP_ERR_PULSOX_NOT_FOUND;
 
     /* ВАЖНО: оставляем датчик в SpO2 mode (0x03) для обратной совместимости.
@@ -645,6 +678,7 @@ static bool calc_spo2(float *spo2_out)
     if (s_count < SPO2_WIN)
         return false;
 
+    /* ---------- DC-средние ---------- */
     uint64_t sum_r = 0, sum_i = 0;
     for (int k = 0; k < SPO2_WIN; k++)
     {
@@ -655,6 +689,7 @@ static bool calc_spo2(float *spo2_out)
     float dc_r = (float)sum_r / SPO2_WIN;
     float dc_i = (float)sum_i / SPO2_WIN;
 
+    /* ---------- AC RMS ---------- */
     float ac_r_sq = 0, ac_i_sq = 0;
     for (int k = 0; k < SPO2_WIN; k++)
     {
@@ -667,54 +702,152 @@ static bool calc_spo2(float *spo2_out)
     float ac_r = sqrtf(ac_r_sq / SPO2_WIN);
     float ac_i = sqrtf(ac_i_sq / SPO2_WIN);
 
-    if (dc_r < 1.0f || dc_i < 1.0f)
-        return false;
+    /* ---------- DC-дрейф (1-я vs 2-я половина окна) ----------
+     * Если DC ушёл >5 % за 8 с — палец двигался / соскочил. */
+    int half = SPO2_WIN / 2;
+    uint64_t sum_r1 = 0, sum_i1 = 0, sum_r2 = 0, sum_i2 = 0;
+    for (int k = 0; k < half; k++)
+    {
+        int idx1 = (s_idx - SPO2_WIN + k + PULSE_WIN) % PULSE_WIN;
+        int idx2 = (s_idx - SPO2_WIN + half + k + PULSE_WIN) % PULSE_WIN;
+        sum_r1 += s_samples[idx1].red;
+        sum_i1 += s_samples[idx1].ir;
+        sum_r2 += s_samples[idx2].red;
+        sum_i2 += s_samples[idx2].ir;
+    }
+    float dc_r_drift = fabsf((float)sum_r2 - (float)sum_r1) / ((float)sum_r1 + 1.0f);
+    float dc_i_drift = fabsf((float)sum_i2 - (float)sum_i1) / ((float)sum_i1 + 1.0f);
 
-    /* FIX: DC_R/DC_I > 0.85 → палец не перекрывает красный LED.
-     * Красный свет идёт в обход тканей → AC_R мал → R занижен →
-     * SpO2 ложно завышен (99.7 % вместо 94 %).
-     * Нормальное соотношение для пальца: DC_R/DC_I = 0.4–0.7. */
-    if (dc_r / dc_i > 0.85f)
+    /* ---------- Производные метрики ---------- */
+    float ratio = (dc_i > 1.0f) ? dc_r / dc_i : 999.0f;
+    float pi = (dc_i > 1.0f) ? ac_i / dc_i : 0.0f; /* перфузионный индекс */
+    float R = (dc_r > 1.0f && dc_i > 1.0f && ac_i > 0.5f)
+                  ? (ac_r / dc_r) / (ac_i / dc_i)
+                  : 0.0f;
+
+    /* ---------- Дебаг: одна строка, ~1 Гц ---------- */
+#ifdef MAX30102_DEBUG
+    static int s_dbg_cnt = 0;
+    s_dbg_cnt++;
+    if (s_dbg_cnt == 1 || s_dbg_cnt % 5 == 0)
+    {
+        ESP_LOGI(TAG,
+                 "spo2: R=%.3f ratio=%.3f PI=%.2f%% "
+                 "dcR=%.0f dcI=%.0f acR=%.0f acI=%.0f "
+                 "driftR=%.2f%% driftI=%.2f%%",
+                 R, ratio, pi * 100.0f, dc_r, dc_i, ac_r, ac_i,
+                 dc_r_drift * 100.0f, dc_i_drift * 100.0f);
+    }
+#endif
+
+    /* ---------- Валидация ---------- */
+
+    /* 0) DC вообще есть? */
+    if (dc_r < 1.0f || dc_i < 1.0f)
     {
 #ifdef MAX30102_DEBUG
-        static int s_reject_cnt = 0;
-        s_reject_cnt++;
-        /* Логируем раз в 50 reject'ов (≈10 с) — чтобы не спамить */
-        if (s_reject_cnt == 1 || s_reject_cnt % 50 == 0)
-        {
-            ESP_LOGW(TAG, "spo2: DC_R/DC_I=%.3f (>0.85) — adjust finger "
-                          "(reject #%d)",
-                     dc_r / dc_i, s_reject_cnt);
-        }
+        static int s_rej_dc = 0;
+        if (++s_rej_dc == 1 || s_rej_dc % 25 == 0)
+            ESP_LOGW(TAG, "spo2: DC too low (dcR=%.0f dcI=%.0f, reject #%d)",
+                     dc_r, dc_i, s_rej_dc);
 #endif
         return false;
     }
 
+    /* 1) Перфузия — самый честный индикатор контакта */
+    if (pi < CONFIG_PULSOX_SPO2_MIN_PI)
+    {
+#ifdef MAX30102_DEBUG
+        static int s_rej_pi = 0;
+        if (++s_rej_pi == 1 || s_rej_pi % 25 == 0)
+            ESP_LOGW(TAG, "spo2: low PI=%.2f%% (reject #%d)",
+                     pi * 100.0f, s_rej_pi);
+#endif
+        return false;
+    }
+
+    /* 2) DC стабильность — палец не дёргается */
+    if (dc_r_drift > CONFIG_PULSOX_SPO2_MAX_DC_DRIFT ||
+        dc_i_drift > CONFIG_PULSOX_SPO2_MAX_DC_DRIFT)
+    {
+#ifdef MAX30102_DEBUG
+        static int s_rej_drift = 0;
+        if (++s_rej_drift == 1 || s_rej_drift % 25 == 0)
+            ESP_LOGW(TAG, "spo2: DC drift R=%.2f%% I=%.2f%% (reject #%d)",
+                     dc_r_drift * 100.0f, dc_i_drift * 100.0f, s_rej_drift);
+#endif
+        return false;
+    }
+
+    /* 3) Красный не «подтекает» мимо пальца.
+     * Отражательный датчик: нормальный DC_R/DC_I = 0.6–0.95. */
+    if (ratio > CONFIG_PULSOX_SPO2_DC_RATIO_MAX)
+    {
+#ifdef MAX30102_DEBUG
+        static int s_rej_ratio = 0;
+        if (++s_rej_ratio == 1 || s_rej_ratio % 25 == 0)
+            ESP_LOGW(TAG, "spo2: high ratio=%.3f (>%.3f, reject #%d)",
+                     ratio, CONFIG_PULSOX_SPO2_DC_RATIO_MAX, s_rej_ratio);
+#endif
+        return false;
+    }
+
+    /* 4) AC амплитуда */
     if (ac_r < MIN_AC_AMPLITUDE || ac_i < MIN_AC_AMPLITUDE)
     {
 #ifdef MAX30102_DEBUG
-        ESP_LOGW(TAG, "spo2: AC too low (ac_r=%.0f ac_i=%.0f, min=%.0f)",
-                 ac_r, ac_i, (float)MIN_AC_AMPLITUDE);
+        static int s_rej_ac = 0;
+        if (++s_rej_ac == 1 || s_rej_ac % 25 == 0)
+            ESP_LOGW(TAG, "spo2: low AC (acR=%.0f acI=%.0f, reject #%d)",
+                     ac_r, ac_i, s_rej_ac);
 #endif
         return false;
     }
 
-    float R = (ac_r / dc_r) / (ac_i / dc_i);
-
+    /* 5) R в физиологичном диапазоне */
+    if (R < 0.45f || R > 0.9f)
+    {
 #ifdef MAX30102_DEBUG
-    ESP_LOGI(TAG, "spo2: R=%.3f (ac_r=%.0f ac_i=%.0f dc_r=%.0f dc_i=%.0f)",
-             R, ac_r, ac_i, dc_r, dc_i);
+        static int s_rej_r = 0;
+        if (++s_rej_r == 1 || s_rej_r % 25 == 0)
+            ESP_LOGW(TAG, "spo2: R=%.3f out of [0.45, 0.9] (reject #%d)",
+                     R, s_rej_r);
 #endif
-
-    float s = -45.060f * R * R + 30.354f * R + 94.845f;
-
-    if (R < 0.4f || R > 0.9f)
         return false;
+    }
+
+    /* R-stability: движение посреди сессии */
+    static float s_R_prev = 0.0f;
+    static int64_t s_R_prev_ts = 0;
+
+    int64_t now_r = esp_timer_get_time();
+    if (s_R_prev > 0.0f && (now_r - s_R_prev_ts) < 3000000LL)
+    {
+        float dev = fabsf(R - s_R_prev) / s_R_prev;
+        if (dev > 0.25f)
+        {
+#ifdef MAX30102_DEBUG
+            static int s_rej_rjump = 0;
+            if (++s_rej_rjump == 1 || s_rej_rjump % 25 == 0)
+                ESP_LOGW(TAG, "spo2: R jump %.3f→%.3f (%.0f%%, reject #%d)",
+                         s_R_prev, R, dev * 100.0f, s_rej_rjump);
+#endif
+            s_R_prev = R;
+            s_R_prev_ts = now_r;
+            return false;
+        }
+    }
+    s_R_prev = R;
+    s_R_prev_ts = now_r;
+
+    /* ---------- SpO2 по формуле Maxim ---------- */
+    float s = -45.060f * R * R + 30.354f * R + 94.845f;
     if (s > 100.0f)
         s = 100.0f;
     if (s < 70.0f)
         return false;
 
+    /* ---------- Медиана по 3 ---------- */
     s_hist[s_hist_idx] = s;
     s_hist_idx = (s_hist_idx + 1) % SPO2_MEDIAN_N;
     if (s_hist_count < SPO2_MEDIAN_N)
@@ -836,8 +969,8 @@ void pulsoximeter_get_reading(pulseoximeter_reading_t *reading)
             s_count++;
 
 #ifdef MAX30102_DEBUG
-        printf("PPG_F,%ld\n",
-               (long)(s_samples[(s_idx - 1 + PULSE_WIN) % PULSE_WIN].ir_filt * 100));
+        // printf("PPG_F,%ld\n",
+        //        (long)(s_samples[(s_idx - 1 + PULSE_WIN) % PULSE_WIN].ir_filt * 100));
 #endif
 
         if (sample_finger)
@@ -864,11 +997,6 @@ void pulsoximeter_get_reading(pulseoximeter_reading_t *reading)
 
     float spo2 = 0, bpm = 0;
 
-    /* FIX: ждём не только «успокоения» BPF, но и полного обновления
-     * окна SPO2_WIN после settle. Иначе первые ~5 секунд в окне сидят
-     * сэмплы переходного процесса IR 30000 → 122000, они дают большой
-     * AC → R завышен → SpO2 занижен (86.7 %, а не 94 %). */
-
     if (s_settle_count > (SETTLE_SAMPLES + SPO2_WIN) && calc_spo2(&spo2))
     {
         reading->valid = true;
@@ -879,6 +1007,45 @@ void pulsoximeter_get_reading(pulseoximeter_reading_t *reading)
     {
         reading->hr_valid = true;
         reading->heart_rate = bpm;
+    }
+
+    /* --- BPM stability gate: SpO2 только при стабильном BPM --- */
+    int64_t now_us = esp_timer_get_time();
+
+    if (reading->hr_valid)
+    {
+        bool bpm_jumped = (s_last_bpm_val > 0.0f) &&
+                          (fabsf(reading->heart_rate - s_last_bpm_val) / s_last_bpm_val > CONFIG_PULSOX_BPM_JUMP_THRESHOLD);
+
+        if (bpm_jumped || s_bpm_stable_since == 0)
+        {
+            s_bpm_stable_since = now_us;
+#ifdef MAX30102_DEBUG
+            ESP_LOGD(TAG, "spo2 gate: BPM %s (%.1f, prev %.1f) — timer reset",
+                     bpm_jumped ? "jumped" : "first",
+                     reading->heart_rate, s_last_bpm_val);
+#endif
+        }
+        s_last_bpm_val = reading->heart_rate;
+    }
+
+    if (reading->valid)
+    {
+        bool spo2_ok = reading->hr_valid && s_bpm_stable_since > 0 && (now_us - s_bpm_stable_since) >= CONFIG_PULSOX_BPM_STABLE_TIME_US;
+        if (!spo2_ok)
+        {
+            reading->valid = false;
+#ifdef MAX30102_DEBUG
+            static int s_gate_cnt = 0;
+            if (++s_gate_cnt == 1 || s_gate_cnt % 25 == 0)
+                ESP_LOGW(TAG, "spo2 gated: hr_valid=%d stable_us=%lld (gate #%d)",
+                         reading->hr_valid,
+                         (long long)(s_bpm_stable_since > 0
+                                         ? now_us - s_bpm_stable_since
+                                         : -1),
+                         s_gate_cnt);
+#endif
+        }
     }
 
     if (reading->valid || reading->hr_valid)
