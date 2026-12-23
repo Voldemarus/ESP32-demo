@@ -68,6 +68,12 @@
 #define CONFIG_PULSOX_SPO2_MAX_DC_DRIFT 0.05f /* 5 % — палец не должен дёргаться */
 #endif
 
+#ifndef CONFIG_PULSOX_SPO2_AC_DROP_MAX
+#define CONFIG_PULSOX_SPO2_AC_DROP_MAX 0.70f /* падение AC_I >30 % от пика — reject */
+#endif
+
+static float s_ac_i_max = 0.0f; /* пик AC_I с момента reset */
+
 /* --- BPM stability gate (protects SpO2 from movement artifacts) --- */
 #ifndef CONFIG_PULSOX_BPM_JUMP_THRESHOLD
 #define CONFIG_PULSOX_BPM_JUMP_THRESHOLD 0.10f /* 10 % */
@@ -266,6 +272,8 @@ static void reset_state(void)
     /* сбросить BPM-stability (новая сессия — новый отсчёт) */
     s_last_bpm_val = 0.0f;
     s_bpm_stable_since = 0;
+
+    s_ac_i_max = 0.0f;
 }
 
 // ---------- Управление питанием ----------
@@ -701,6 +709,25 @@ static bool calc_spo2(float *spo2_out)
     }
     float ac_r = sqrtf(ac_r_sq / SPO2_WIN);
     float ac_i = sqrtf(ac_i_sq / SPO2_WIN);
+
+    /* ---------- AC_I stability: защита от "палец жмут / убирают" ----------
+     * При нажатии AC_I падает быстрее AC_R (IR глубже проникает),
+     * R завышается, SpO2 ложно занижается (ppg20 session 1: 96 → 86 %).
+     * При ослаблении контакта — наоборот. Ловим оба направления. */
+    if (ac_i > s_ac_i_max)
+        s_ac_i_max = ac_i;
+
+    if (s_ac_i_max > 0.0f && ac_i < s_ac_i_max * CONFIG_PULSOX_SPO2_AC_DROP_MAX)
+    {
+#ifdef MAX30102_DEBUG
+        static int s_rej_acdrop = 0;
+        if (++s_rej_acdrop == 1 || s_rej_acdrop % 25 == 0)
+            ESP_LOGW(TAG, "spo2: AC_I drop %.0f→%.0f (%.0f%% от пика, reject #%d)",
+                     s_ac_i_max, ac_i,
+                     100.0f * ac_i / s_ac_i_max, s_rej_acdrop);
+#endif
+        return false;
+    }
 
     /* ---------- DC-дрейф (1-я vs 2-я половина окна) ----------
      * Если DC ушёл >5 % за 8 с — палец двигался / соскочил. */
