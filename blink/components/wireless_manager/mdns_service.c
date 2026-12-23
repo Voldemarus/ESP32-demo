@@ -37,8 +37,8 @@ esp_err_t mdns_service_start(const dushnila_mdns_service_config_t *cfg)
     size_t pos = 0;
     if (cfg->has_bme280)
         append_module(hw, sizeof(hw), &pos, "BME280");
-    if (cfg->has_sgd40)
-        append_module(hw, sizeof(hw), &pos, "SGD40");
+    if (cfg->has_scd40)
+        append_module(hw, sizeof(hw), &pos, "SCD40");
     if (cfg->has_max30102)
         append_module(hw, sizeof(hw), &pos, "MAX30102");
     if (hw[0] == '\0')

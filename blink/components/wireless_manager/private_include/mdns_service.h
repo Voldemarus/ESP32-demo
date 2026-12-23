@@ -12,7 +12,7 @@ typedef struct
     uint16_t http_port;
 
     bool has_bme280;
-    bool has_sgd40;
+    bool has_scd40;
     bool has_max30102;
 } dushnila_mdns_service_config_t;
 

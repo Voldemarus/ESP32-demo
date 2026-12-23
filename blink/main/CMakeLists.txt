@@ -7,6 +7,7 @@ idf_component_register(
         esp_driver_gpio
         pulsoximeter
         BME280          # датчик температуры/давления/влажности
+	SCD40		# датчик CO2 
         esp_common
 	    esp_gdbstub	# поддержка отладчика без JTAG
         esp_libc        # базовая C-библиотека (заменяет newlib)

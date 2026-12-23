@@ -57,7 +57,7 @@ esp_err_t wireless_manager_start(const wireless_manager_config_t *cfg)
         .firmware_version = cfg->firmware_version,
         .http_port = cfg->web_port,
         .has_bme280 = cfg->has_bme280,
-        .has_sgd40 = cfg->has_sgd40,
+        .has_scd40 = cfg->has_scd40,
         .has_max30102 = cfg->has_max30102,
     };
     if (mdns_service_start(&mcfg) != ESP_OK)

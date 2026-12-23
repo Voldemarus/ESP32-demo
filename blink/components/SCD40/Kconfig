@@ -1,0 +1,11 @@
+menu "Pulsoximeter (MAX30102)"
+
+config PULSOXIMETER_INTERRUPT
+    int "INT pin GPIO (proximity interrupt)"
+    range 0 39
+    default 27
+    help
+        GPIO connected to MAX30102 INT pin. Used for PROX_INT
+        finger detection and wake from idle.
+
+endmenu

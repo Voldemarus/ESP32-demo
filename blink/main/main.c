@@ -27,6 +27,7 @@
 #include "wireless_manager.h"
 #include "PulsOximeter.h"
 #include "BME280.h"
+#include "SCD40.h"
 
 static const char *TAG = "Dushnila";
 
@@ -53,7 +54,7 @@ static const char *TAG = "Dushnila";
 
 /* Конфигурация подключенного оборудования */
 static uint8_t HW_BME_280 = 0;
-static uint8_t HW_SGD40 = 0;
+static uint8_t HW_SCD40 = 0;
 static uint8_t HW_MAX30102 = 0;
 
 static pulseoximeter_reading_t oxygen_reading;
@@ -126,6 +127,15 @@ static void setup_i2c(void)
             ESP_LOGW(TAG, "Cannot put GY-MAX30102 into sleep mode");
         }
     }
+
+    if (scd40_init(bus) != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Датчик SCD40 не найден");
+    }
+    else
+    {
+        HW_SCD40 = 1;
+    }
 }
 
 /* ---------- Callback для web-эндпоинта /oxygen ---------- */
@@ -153,7 +163,7 @@ void app_main(void)
         .firmware_version = FIRMWARE_VERSION,
         .web_port = 80,
         .has_bme280 = (HW_BME_280 != 0),
-        .has_sgd40 = (HW_SGD40 != 0),
+        .has_scd40 = (HW_SCD40 != 0),
         .has_max30102 = (HW_MAX30102 != 0),
         .indicator_gpio = BLINK_GPIO,
         .error_blink_gpio = BLINK_GPIO_2,
