@@ -19,15 +19,16 @@
 #define ESP_ERR_SCD40_NOT_FOUND (ESP_ERR_INVALID_STATE)         // сенсор не отвечает / неверный PART_ID
 #define ESP_ERR_SCD40_FIFO_EMPTY (ESP_ERR_NOT_FOUND)            // в FIFO пока нет данных
 #define ESP_ERR_SCD40_NOT_INITIALIZED (ESP_ERR_INVALID_STATE)   // init() не вызывался
-#define ESP_ERR_SCD40_SIGNAL_INVALID (ESP_ERR_INVALID_RESPONSE) // AC-компонента слишком мала (нет пальца)
-
+#define ESP_ERR_SCD40_SIGNAL_INVALID (ESP_ERR_INVALID_RESPONSE) // AC-компонента слишком мала
 
 typedef struct
 {
-    bool valid;           // true, если SpO2 рассчитан корректно
-    bool hr_valid;        // true, если пульс (BPM) рассчитан корректно
-    esp_err_t error;      // ESP_OK или причина, если ни SpO2, ни BPM не получены
-    float co2;            // уровень CO2, ppm (0, если не рассчитан)
+    bool valid;        // true, если данные (CO2, T, RH) получены и корректны
+    bool data_ready;   // true, если датчик сообщил о готовности нового набора данных
+    esp_err_t error;   // ESP_OK или причина, если данные не получены
+    float co2;         // уровень CO2, ppm
+    float temperature; // температура, °C
+    float humidity;    // относительная влажность, %RH
 } scd40_reading_t;
 
 // Возвращает ESP_OK при обнаружении SCD40, иначе — ESP_ERR_SCD40_NOT_FOUND
@@ -40,4 +41,3 @@ void scd40_get_reading(scd40_reading_t *reading);
  * Запускает отдельную задачу с частотой дискретизации датчика. */
 esp_err_t scd40_start_ppg_debug(uint32_t sample_rate_hz);
 esp_err_t scd40_stop_ppg_debug(void);
-
